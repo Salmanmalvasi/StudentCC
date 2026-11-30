@@ -27,6 +27,7 @@ public class EmptyStateAdapter extends RecyclerView.Adapter<EmptyStateAdapter.Vi
     final int type;
     ButtonAttributes buttonAttributes;
     String message;
+    String subtitleMessage;
 
     public EmptyStateAdapter(int type) {
         this.type = type;
@@ -40,6 +41,13 @@ public class EmptyStateAdapter extends RecyclerView.Adapter<EmptyStateAdapter.Vi
     public EmptyStateAdapter(int type, String message, ButtonAttributes buttonAttributes) {
         this.type = type;
         this.message = message;
+        this.buttonAttributes = buttonAttributes;
+    }
+
+    public EmptyStateAdapter(int type, String message, String subtitleMessage, ButtonAttributes buttonAttributes) {
+        this.type = type;
+        this.message = message;
+        this.subtitleMessage = subtitleMessage;
         this.buttonAttributes = buttonAttributes;
     }
 
@@ -92,6 +100,10 @@ public class EmptyStateAdapter extends RecyclerView.Adapter<EmptyStateAdapter.Vi
 
         if (this.message != null) {
             holder.setText(message);
+        }
+        if (this.subtitleMessage != null && !this.subtitleMessage.isEmpty()) {
+            holder.subtitle.setVisibility(View.VISIBLE);
+            holder.subtitle.setText(this.subtitleMessage);
         }
 
         holder.setButton(this.buttonAttributes);
@@ -146,7 +158,12 @@ public class EmptyStateAdapter extends RecyclerView.Adapter<EmptyStateAdapter.Vi
 
             this.button.setVisibility(View.VISIBLE);
             this.button.setOnClickListener(view -> buttonAttributes.onClick());
-            this.button.setText(buttonAttributes.getButtonTextId());
+            String dynamicText = buttonAttributes.getButtonText();
+            if (dynamicText != null && !dynamicText.isEmpty()) {
+                this.button.setText(dynamicText);
+            } else {
+                this.button.setText(buttonAttributes.getButtonTextId());
+            }
         }
 
         public void startDayOffAnimation() {
@@ -160,5 +177,9 @@ public class EmptyStateAdapter extends RecyclerView.Adapter<EmptyStateAdapter.Vi
         void onClick();
 
         int getButtonTextId();
+
+        default String getButtonText() {
+            return null;
+        }
     }
 }

@@ -105,6 +105,8 @@ public class VTOPService extends Service {
     Callback callback;
     Integer counter, maxProgress, progress;
     private int errorRetryCount = 0;
+    private int captchaReadinessChecks = 0;
+    private boolean captchaPageReloaded = false;
     NotificationCompat.Builder notification;
     NotificationManager notificationManager;
     PageState pageState;
@@ -115,9 +117,13 @@ public class VTOPService extends Service {
     Map<String, Slot> theorySlots, labSlots, projectSlots;
     Map<String, String> semesters;
     String username, password, semesterID;
+    private boolean planningAttendanceWritten, planningFinalizing;
     CompositeDisposable compositeDisposable;
     private boolean isQuickSync = false;
     private boolean isAllSemestersSync = false;
+    private String attendanceSummaryHtml;
+    private List<Course> attendanceCourses = java.util.Collections.emptyList();
+    private List<Slot> attendanceSlots = java.util.Collections.emptyList();
 
     public static class DayPeriod {
         public final String day;
@@ -562,7 +568,27 @@ public class VTOPService extends Service {
                     "VTOPService started foreground sync execution. isAllSemestersSync=" + isAllSemestersSync);
 
             this.counter = 0;
+            this.errorRetryCount = 0;
+            this.captchaReadinessChecks = 0;
+            this.captchaPageReloaded = false;
             this.maxProgress = 14;
+            this.appDatabase = AppDatabase.getInstance(getApplicationContext());
+            this.sharedPreferences = SettingsRepository.getSharedPreferences(getApplicationContext());
+            if (!SettingsRepository.isSignedIn(this)) {
+                this.semesters = null;
+                this.semesterID = null;
+                this.theoryCourses = null;
+                this.labCourses = null;
+                this.projectCourses = null;
+                this.theorySlots = null;
+                this.labSlots = null;
+                this.projectSlots = null;
+                this.attendanceSummaryHtml = null;
+                this.attendanceCourses = java.util.Collections.emptyList();
+                this.attendanceSlots = java.util.Collections.emptyList();
+                this.planningAttendanceWritten = false;
+                this.planningFinalizing = false;
+            }
 
             SharedPreferences encryptedSharedPreferences = SettingsRepository
                     .getEncryptedSharedPreferences(getApplicationContext());
@@ -589,7 +615,9 @@ public class VTOPService extends Service {
                     }
                 }
 
-                boolean hasExistingSession = android.webkit.CookieManager.getInstance().hasCookies();
+                boolean hasExistingSession = com.salmanmalvasi.studentcc.sync.VTOPLoginPage.canResumeSession(
+                        SettingsRepository.isSignedIn(this),
+                        CookieManager.getInstance().getCookie(SettingsRepository.VTOP_BASE_URL));
                 boolean isPageAlreadyLoaded = this.webView != null && this.webView.getUrl() != null
                         && this.webView.getUrl().contains("/vtop/");
                 if (this.isAllSemestersSync && isPageAlreadyLoaded && this.semesters != null
@@ -604,7 +632,7 @@ public class VTOPService extends Service {
                 } else {
                     android.util.Log.i("VTOPService",
                             "No existing session cookies. Initiating authentication flow via /login");
-                    this.reloadPage("/login", false);
+                    this.reloadPage("/login", !SettingsRepository.isSignedIn(this));
                 }
             }
         }
@@ -614,6 +642,7 @@ public class VTOPService extends Service {
 
     @Override
     public void onDestroy() {
+        com.salmanmalvasi.studentcc.planning.AcademicRepository.endSync(this);
         this.compositeDisposable.dispose();
         super.onDestroy();
     }
@@ -890,9 +919,19 @@ public class VTOPService extends Service {
         this.notificationManager.notify(SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD, this.notification.build());
 
         if (destroySession) {
-            CookieManager.getInstance().removeAllCookies(null);
             this.webView.clearCache(true);
             this.webView.clearHistory();
+            try {
+                android.webkit.WebStorage.getInstance().deleteAllData();
+            } catch (Throwable ignored) {
+            }
+            CookieManager.getInstance().removeAllCookies(removed -> {
+                CookieManager.getInstance().flush();
+                if (this.webView != null && !this.isWebViewDestroyed) {
+                    this.webView.loadUrl(SettingsRepository.VTOP_BASE_URL + path);
+                }
+            });
+            return;
         }
 
         this.webView.loadUrl(SettingsRepository.VTOP_BASE_URL + path);
@@ -933,7 +972,8 @@ public class VTOPService extends Service {
     private void error(final int errorCode, final String errorMessage) {
         errorRetryCount++;
         String userFriendlyMsg = errorMessage;
-        if (errorMessage != null && (errorMessage.toLowerCase().contains("max concurrent") || errorMessage.contains("500"))) {
+        if (errorMessage != null
+                && (errorMessage.toLowerCase().contains("max concurrent") || errorMessage.contains("500"))) {
             userFriendlyMsg = "VTOP server congested (max concurrent user limit reached on VIT's server). Please retry in a few minutes.";
         }
         android.util.Log.e("VTOPService", "Error " + errorCode + ": " + errorMessage
@@ -941,12 +981,15 @@ public class VTOPService extends Service {
 
         if (errorRetryCount >= MAX_ERROR_RETRIES) {
             Toast.makeText(getApplicationContext(),
-                    "Sync failed after " + MAX_ERROR_RETRIES + " attempts. " + (errorCode == 901 ? "Exam schedule congested: " : "Error " + errorCode + ". ") + userFriendlyMsg,
+                    "Sync failed after " + MAX_ERROR_RETRIES + " attempts. "
+                            + (errorCode == 901 ? "Exam schedule congested: " : "Error " + errorCode + ". ")
+                            + userFriendlyMsg,
                     Toast.LENGTH_LONG).show();
             endService(true);
         } else {
             Toast.makeText(getApplicationContext(),
-                    (errorCode == 901 ? "Exam schedule busy. " : "Error " + errorCode + ". ") + userFriendlyMsg + " Retrying...",
+                    (errorCode == 901 ? "Exam schedule busy. " : "Error " + errorCode + ". ") + userFriendlyMsg
+                            + " Retrying...",
                     Toast.LENGTH_SHORT).show();
             this.reloadPage("/login", true);
         }
@@ -956,71 +999,56 @@ public class VTOPService extends Service {
      * Function to open the login page.
      */
     private void openSignIn() {
-        /*
-         * JSON response format
-         * {
-         * "success": true|false
-         * }
-         */
-        webView.evaluateJavascript("(function() {" +
-                "const response = {" +
-                "    success: false" +
-                "};" +
-                "$.ajax({" +
-                "    type: 'POST'," +
-                "    url: '/vtop/prelogin/setup'," +
-                "    data: $('#stdForm').serialize()," +
-                "    async: false," +
-                "    success: function(res) {" +
-                "        response.success = true;" +
-                "    }" +
-                "});" +
-                "return response;" +
-                "})();", responseString -> {
-                    try {
-                        this.pageState = null;
-                        this.reloadPage("/login", false);
-                    } catch (Exception e) {
-                        error(103, e.getLocalizedMessage());
-                    }
-                });
+        if (webView == null || isWebViewDestroyed)
+            return;
+        String script = "(function(){try{var form=document.getElementById('stdForm');"
+                + "if(!form) return {success:false};var pairs=[];"
+                + "Array.prototype.forEach.call(form.elements,function(e){if(e.name && !e.disabled) pairs.push(encodeURIComponent(e.name)+'='+encodeURIComponent(e.value));});"
+                + "var request=new XMLHttpRequest();request.open('POST','/vtop/prelogin/setup',false);"
+                + "request.setRequestHeader('Content-Type','application/x-www-form-urlencoded');request.send(pairs.join('&'));"
+                + "return {success:request.status>=200 && request.status<400};}catch(e){return {success:false};}})();";
+        webView.evaluateJavascript(script, response -> {
+            JSONObject result = com.salmanmalvasi.studentcc.sync.VTOPLoginPage.decodeObject(response);
+            if (result == null || !result.optBoolean("success", false)) {
+                error(103,
+                        "VTOP could not prepare the student sign-in page. Please check your connection and try again.");
+                return;
+            }
+            this.pageState = null;
+            this.reloadPage("/login", false);
+        });
     }
 
     /**
      * Function to get the type of captcha (Default Captcha / Google reCaptcha).
      */
     private void getCaptchaType() {
-        /*
-         * JSON response format
-         *
-         * {
-         * "captcha_type": "DEFAULT"|"GRECAPTCHA"
-         * }
-         */
-        webView.evaluateJavascript("(function() {" +
-                "const response = {" +
-                "    captcha_type: 'DEFAULT'" +
-                "};" +
-                "if ($('input[id=\"gResponse\"]').length === 1) {" +
-                "   response.captcha_type = 'GRECAPTCHA';" +
-                "}" +
-                "return response;" +
-                "})();", responseString -> {
-                    try {
-                        JSONObject response = new JSONObject(responseString);
-                        this.notification.setContentTitle(getString(R.string.captcha_wait));
-                        this.notificationManager.notify(SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD,
-                                notification.build());
-
-                        if (response.getString("captcha_type").equals("DEFAULT")) {
-                            getCaptcha();
-                        } else {
-                            executeCaptcha();
-                        }
-                    } catch (Exception e) {
-                        error(104, e.getLocalizedMessage());
-                    }
-                });
+        if (webView == null || isWebViewDestroyed)
+            return;
+        webView.evaluateJavascript(com.salmanmalvasi.studentcc.sync.VTOPLoginPage.challengeScript(), response -> {
+            com.salmanmalvasi.studentcc.sync.VTOPLoginPage.Challenge challenge = com.salmanmalvasi.studentcc.sync.VTOPLoginPage
+                    .challenge(response);
+            if (challenge == com.salmanmalvasi.studentcc.sync.VTOPLoginPage.Challenge.NOT_READY) {
+                if (++captchaReadinessChecks <= 8) {
+                    new Handler(getMainLooper()).postDelayed(this::getCaptchaType, 500);
+                } else if (!captchaPageReloaded) {
+                    captchaPageReloaded = true;
+                    captchaReadinessChecks = 0;
+                    reloadPage("/login", true);
+                } else {
+                    error(104,
+                            "VTOP's sign-in challenge did not finish loading. Check your connection and update Android System WebView, then try again.");
+                }
+                return;
+            }
+            captchaReadinessChecks = 0;
+            this.notification.setContentTitle(getString(R.string.captcha_wait));
+            this.notificationManager.notify(SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD, notification.build());
+            if (challenge == com.salmanmalvasi.studentcc.sync.VTOPLoginPage.Challenge.DEFAULT)
+                getCaptcha();
+            else
+                executeCaptcha();
+        });
     }
 
     /**
@@ -1371,13 +1399,13 @@ public class VTOPService extends Service {
                     webView.evaluateJavascript("(function() {" +
                             "if (typeof captchaInterval != 'undefined') clearInterval(captchaInterval);" +
                             "if (typeof executeInterval != 'undefined') clearInterval(executeInterval);" +
-                            "$('#vtopLoginForm [name=\"username\"]').val('" + username.replaceAll("'", "\\\\'") + "');"
+                            "$('#vtopLoginForm [name=\"username\"]').val(" + JSONObject.quote(username) + ");"
                             +
-                            "$('#vtopLoginForm [name=\"password\"]').val('" + password.replaceAll("'", "\\\\'") + "');"
+                            "$('#vtopLoginForm [name=\"password\"]').val(" + JSONObject.quote(password) + ");"
                             +
-                            "$('#vtopLoginForm [name=\"captchaStr\"]').val('" + captcha.replaceAll("'", "\\\\'") + "');"
+                            "$('#vtopLoginForm [name=\"captchaStr\"]').val(" + JSONObject.quote(captcha) + ");"
                             +
-                            "$('#vtopLoginForm [name=\"gResponse\"]').val('" + captcha.replaceAll("'", "\\\\'") + "');"
+                            "$('#vtopLoginForm [name=\"gResponse\"]').val(" + JSONObject.quote(captcha) + ");"
                             +
                             "var response = {" +
                             "    authorised: false," +
@@ -1391,16 +1419,16 @@ public class VTOPService extends Service {
                             "    async: false," +
                             "    success : function(res) {" +
                             "        if (!res) return;" +
-                            "        if (res.search('___INTERNAL___RESPONSE___') !== -1 || res.includes('authorizedIDX') || res.includes('/content')) {"
+                            "        var returnedDoc = new DOMParser().parseFromString(res, 'text/html');" +
+                            "        var hasLoginForm = !!returnedDoc.querySelector('#vtopLoginForm');" +
+                            "        var hasAuthenticatedId = !!returnedDoc.querySelector('#authorizedIDX,#authorizedID');"
+                            +
+                            "        if (!hasLoginForm && (hasAuthenticatedId || res.search('___INTERNAL___RESPONSE___') !== -1)) {"
                             +
                             "            response.authorised = true;" +
                             "            return;" +
                             "        }" +
                             "        $('#page_outline').html(res);" +
-                            "        if (res.includes('authorizedIDX') || $('#authorizedIDX').length === 1) {" +
-                            "            response.authorised = true;" +
-                            "            return;" +
-                            "        }" +
                             "        var pageContent = res.toLowerCase();" +
                             "        var invalidCaptchaRegex = new RegExp(/invalid\\s*captcha/);" +
                             "        var invalidCredentialsRegex = new RegExp(/invalid\\s*(user\\s*name|login\\s*id|user\\s*id)\\s*\\/\\s*password/);"
@@ -1436,16 +1464,6 @@ public class VTOPService extends Service {
                                 try {
                                     JSONObject response = new JSONObject(responseString);
                                     boolean isAuthorised = response.optBoolean("authorised", false);
-
-                                    if (!isAuthorised) {
-                                        String cookies = com.salmanmalvasi.studentcc.helpers.FastScraper
-                                                .getVtopCookies();
-                                        if (cookies != null && cookies.contains("JSESSIONID")) {
-                                            android.util.Log.i("VTOPService",
-                                                    "Session cookies verified after login ajax; proceeding as authorised.");
-                                            isAuthorised = true;
-                                        }
-                                    }
 
                                     if (isAuthorised) {
                                         this.reloadPage("/content", false);
@@ -1558,8 +1576,8 @@ public class VTOPService extends Service {
 
                         for (int i = 0; i < semesterArray.length(); ++i) {
                             JSONObject semesterObject = semesterArray.getJSONObject(i);
-                            String semesterName = semesterObject.getString("name");
-                            this.semesters.put(semesterName, semesterObject.getString("id"));
+                            String semesterName = semesterObject.getString("name").trim();
+                            this.semesters.put(semesterName, semesterObject.getString("id").trim());
 
                             if (i > 0)
                                 availableSemesters.append(",");
@@ -1567,41 +1585,50 @@ public class VTOPService extends Service {
                         }
 
                         // Save available semesters to SharedPreferences
-                        this.sharedPreferences.edit().putString("availableSemesters", availableSemesters.toString())
-                                .apply();
+                        SharedPreferences.Editor semEditor = this.sharedPreferences.edit()
+                                .putString("availableSemesters", availableSemesters.toString());
 
                         try {
                             JSONObject semMapObj = new JSONObject();
                             for (Map.Entry<String, String> entry : this.semesters.entrySet()) {
                                 semMapObj.put(entry.getKey(), entry.getValue());
                             }
-                            this.sharedPreferences.edit().putString("semestersMapJson", semMapObj.toString()).apply();
+                            semEditor.putString("semestersMapJson", semMapObj.toString());
                         } catch (Exception ignored) {
                         }
+                        semEditor.commit();
 
                         if (response.has("csrf") && !response.isNull("csrf") && !response.getString("csrf").isEmpty()) {
                             this.sharedPreferences.edit().putString("last_csrf", response.getString("csrf")).apply();
                         }
-                        if (response.has("authorizedID") && !response.isNull("authorizedID")
-                                && !response.getString("authorizedID").isEmpty()) {
-                            this.sharedPreferences.edit().putString("username", response.getString("authorizedID"))
-                                    .apply();
+                        String resolvedAuthorizedId = response.optString("authorizedID", "").trim();
+                        if (!resolvedAuthorizedId.isEmpty() && !"null".equalsIgnoreCase(resolvedAuthorizedId)) {
+                            SettingsRepository.recordAuthenticatedUsername(this, resolvedAuthorizedId);
+                        } else if (this.username != null && !this.username.trim().isEmpty()) {
+                            SettingsRepository.recordAuthenticatedUsername(this, this.username.trim());
                         }
 
                         if (this.isAllSemestersSync) {
+                            String selected = resolveSemesterKey(sharedPreferences.getString("semester", ""));
+                            if (selected != null) this.semesterID = this.semesters.get(selected);
+                            else if (semesterArray.length() > 0) this.semesterID = semesterArray.getJSONObject(0).getString("id").trim();
+                            sharedPreferences.edit().putString("last_vtop_semester_id", this.semesterID)
+                                    .putString("last_vtop_semester_owner",
+                                            SettingsRepository.getAuthorizedUsername(this))
+                                    .apply();
                             startAllSemestersSyncPipeline();
                             return;
                         }
 
                         // Check if user has a preferred semester, otherwise use first one
-                        String preferredSemester = this.sharedPreferences.getString("semester", "");
-                        if (!preferredSemester.isEmpty() && this.semesters.containsKey(preferredSemester)) {
+                        String preferredSemester = resolveSemesterKey(this.sharedPreferences.getString("semester", ""));
+                        if (preferredSemester != null) {
                             setSemester(preferredSemester);
                         } else if (semesterArray.length() > 0) {
                             // Automatically select the current semester (assume first in the list is
                             // current)
                             JSONObject currentSemester = semesterArray.getJSONObject(0);
-                            setSemester(currentSemester.getString("name"));
+                            setSemester(currentSemester.getString("name").trim());
                         } else {
                             this.endService(true);
                         }
@@ -1612,6 +1639,19 @@ public class VTOPService extends Service {
     }
 
     private void startAllSemestersSyncPipeline() {
+        String selected = sharedPreferences.getString("semester", "");
+        if (this.semesters != null && this.semesters.containsKey(selected))
+            this.semesterID = this.semesters.get(selected);
+        if (this.semesterID == null || this.semesterID.isEmpty()) {
+            String owner = sharedPreferences.getString("last_vtop_semester_owner", "");
+            if (SettingsRepository.getAuthorizedUsername(this).equals(owner)) {
+                this.semesterID = sharedPreferences.getString("last_vtop_semester_id", "");
+            }
+        }
+        downloadOfficialOdDetails(this::continueAllSemestersSyncPipeline);
+    }
+
+    private void continueAllSemestersSyncPipeline() {
         android.util.Log.i("VTOPService", "Starting All-Semesters Quick Sync pipeline across all available semesters.");
 
         com.salmanmalvasi.studentcc.helpers.MultiSemesterRepository repo = com.salmanmalvasi.studentcc.helpers.MultiSemesterRepository
@@ -1786,17 +1826,56 @@ public class VTOPService extends Service {
         });
     }
 
+    private String activeSyncAccount() {
+        String authorized = SettingsRepository.getAuthorizedUsername(this);
+        if (authorized != null && !authorized.isEmpty()) {
+            return authorized;
+        }
+        return this.username != null ? this.username.trim().toUpperCase(Locale.US) : "";
+    }
+
+    private String resolveSemesterKey(String preferred) {
+        if (preferred == null || this.semesters == null || this.semesters.isEmpty()) return null;
+        String trimmed = preferred.trim().replaceAll("\\s+", " ");
+        if (trimmed.isEmpty()) return null;
+        if (this.semesters.containsKey(preferred)) return preferred;
+        if (this.semesters.containsKey(trimmed)) return trimmed;
+        for (String key : this.semesters.keySet()) {
+            if (key != null && key.trim().replaceAll("\\s+", " ").equalsIgnoreCase(trimmed)) {
+                return key;
+            }
+        }
+        return null;
+    }
+
     /**
      * Function to set the semester ID based on the semester selected.
      */
     public void setSemester(String semester) {
-        this.semesterID = this.semesters.get(semester);
+        String resolvedKey = resolveSemesterKey(semester);
+        String chosenName = resolvedKey != null ? resolvedKey : semester;
+        this.semesterID = resolvedKey != null ? this.semesters.get(resolvedKey) : this.semesters.get(semester);
+        String syncAccount = activeSyncAccount();
+        SharedPreferences.Editor editor = this.sharedPreferences.edit()
+                .putString("semester", chosenName != null ? chosenName.trim() : "")
+                .putString("last_vtop_semester_id", this.semesterID)
+                .putString("last_vtop_semester_owner", syncAccount);
+        if (this.semesterID != null) {
+            editor.putString("semesterID", this.semesterID)
+                    .putString("semesterSubId", this.semesterID);
+        }
+        editor.commit();
+        // OD is an independent authenticated-login step, before any
+        // timetable/attendance work.
+        com.salmanmalvasi.studentcc.planning.AcademicRepository.beginSync(this, syncAccount, this.semesterID);
+        downloadOfficialOdDetails(this::continueSemesterSync);
+    }
+
+    private void continueSemesterSync() {
         android.util.Log.i("VTOPService", "Starting legacy WebView sync pipeline. isQuickSync=" + isQuickSync);
         if (isQuickSync) {
             this.maxProgress = 3;
-            loadCoursesAndSlotsFromDatabase(() -> {
-                getCreditsCGPA(this::downloadAttendance);
-            });
+            loadCoursesAndSlotsFromDatabase(() -> getCreditsCGPA(this::downloadAttendance));
         } else {
             getName();
         }
@@ -1811,10 +1890,16 @@ public class VTOPService extends Service {
     private void loadCoursesAndSlotsFromDatabase(Runnable onLoaded) {
         if (this.theorySlots != null && !this.theorySlots.isEmpty()) {
             List<Course> cachedCourses = new ArrayList<>();
-            if (theoryCourses != null) cachedCourses.addAll(theoryCourses.values());
-            if (labCourses != null) cachedCourses.addAll(labCourses.values());
-            if (projectCourses != null) cachedCourses.addAll(projectCourses.values());
-            if (!cachedCoursesMatchSemester(cachedCourses)) { downloadCourses(); return; }
+            if (theoryCourses != null)
+                cachedCourses.addAll(theoryCourses.values());
+            if (labCourses != null)
+                cachedCourses.addAll(labCourses.values());
+            if (projectCourses != null)
+                cachedCourses.addAll(projectCourses.values());
+            if (!cachedCoursesMatchSemester(cachedCourses)) {
+                downloadCourses();
+                return;
+            }
             if (onLoaded != null)
                 onLoaded.run();
             return;
@@ -1826,7 +1911,8 @@ public class VTOPService extends Service {
                 this.appDatabase.coursesDao().getAllCourses(),
                 this.appDatabase.coursesDao().getAllSlots(),
                 (courses, slots) -> {
-                    if (!cachedCoursesMatchSemester(courses)) return -1;
+                    if (!cachedCoursesMatchSemester(courses))
+                        return -1;
                     this.theorySlots = new HashMap<>();
                     this.labSlots = new HashMap<>();
                     this.projectSlots = new HashMap<>();
@@ -1887,10 +1973,16 @@ public class VTOPService extends Service {
     }
 
     private boolean cachedCoursesMatchSemester(List<Course> courses) {
-        if (semesterID == null || semesterID.trim().isEmpty()) return false;
+        return coursesMatchSemester(this.semesterID, courses);
+    }
+
+    public static boolean coursesMatchSemester(String expectedSemesterId, List<Course> courses) {
+        if (expectedSemesterId == null || expectedSemesterId.trim().isEmpty()) return false;
+        if (courses == null || courses.isEmpty()) return false;
+        String target = expectedSemesterId.trim();
         for (Course course : courses) {
-            if (course.semesterId != null && !course.semesterId.trim().isEmpty()
-                    && !semesterID.trim().equalsIgnoreCase(course.semesterId.trim())) return false;
+            if (course.semesterId == null || course.semesterId.trim().isEmpty()
+                    || !target.equalsIgnoreCase(course.semesterId.trim())) return false;
         }
         return true;
     }
@@ -2005,7 +2097,8 @@ public class VTOPService extends Service {
                         }
                         if (response.has("total_credits")) {
                             double credits = response.getDouble("total_credits");
-                            if (Double.isFinite(credits) && credits >= 0) editor.putFloat("totalCredits", (float) credits);
+                            if (Double.isFinite(credits) && credits >= 0)
+                                editor.putFloat("totalCredits", (float) credits);
                         }
                         editor.apply();
                         if (validCgpa) {
@@ -2020,7 +2113,8 @@ public class VTOPService extends Service {
                             android.util.Log.w("VTOPService", "getCreditsCGPA: no data in response, continuing...");
                         }
                     } catch (Exception e) {
-                        android.util.Log.w("VTOPService", "Optional cumulative summary could not be read; retaining saved data.");
+                        android.util.Log.w("VTOPService",
+                                "Optional cumulative summary could not be read; retaining saved data.");
                     } finally {
                         next.run();
                     }
@@ -2075,7 +2169,8 @@ public class VTOPService extends Service {
                 "        var courseIndex, creditsIndex, slotVenueIndex, facultyIndex, classNumberIndex;" +
                 "        for(var i = 0; i < headings.length; ++i) {" +
                 "            var heading = headings[i].innerText.toLowerCase();" +
-                "            if (heading.includes('class') && (heading.includes('nbr') || heading.includes('number') || heading.includes('id'))) {" +
+                "            if (heading.includes('class') && (heading.includes('nbr') || heading.includes('number') || heading.includes('id'))) {"
+                +
                 "                classNumberIndex = i;" +
                 "            } else if (heading == 'course') {" +
                 "                courseIndex = i;" +
@@ -2104,7 +2199,8 @@ public class VTOPService extends Service {
                 "            var rawFaculty = cells[facultyIndex + offset].innerText.replace(/\\t/g,'').replace(/\\n/g,'').split('-');"
                 +
                 "            course.code = rawCourse.split('-')[0].trim();" +
-                "            course.class_id = classNumberIndex === undefined ? null : cells[classNumberIndex + offset].innerText.trim();" +
+                "            course.class_id = classNumberIndex === undefined ? null : cells[classNumberIndex + offset].innerText.trim();"
+                +
                 "            course.course_system = rawCourse.toUpperCase().includes('ACE') ? 'ACE' : null;" +
                 "            course.title = rawCourse.split('-').slice(1).join('-').split('(')[0].trim();" +
                 "            course.type = (rawCourseType.includes('lab')) ? 'lab' : ((rawCourseType.includes('project')) ? 'project' : 'theory');"
@@ -2212,6 +2308,24 @@ public class VTOPService extends Service {
                                     marksDao.deleteCumulativeMarks().blockingAwait();
                                     if (!retainedTotals.isEmpty()) marksDao.insertCumulativeMarks(retainedTotals).blockingAwait();
                                     if (!retainedExams.isEmpty()) appDatabase.examsDao().insert(retainedExams).blockingAwait();
+                                    boolean semesterChanged = false;
+                                    if (previousCourses != null && !previousCourses.isEmpty()) {
+                                        for (Course prev : previousCourses) {
+                                            if (prev.semesterId != null && !prev.semesterId.trim().isEmpty()
+                                                    && semesterID != null
+                                                    && !semesterID.trim().equalsIgnoreCase(prev.semesterId.trim())) {
+                                                semesterChanged = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (semesterChanged || courses.isEmpty()) {
+                                        sharedPreferences.edit()
+                                                .putFloat("overallAttendance", 0f)
+                                                .putInt("attendedClasses", 0)
+                                                .putInt("totalClasses", 0)
+                                                .commit();
+                                    }
                                 })));
                         saveCoursesObservable
                                 .subscribeOn(Schedulers.single())
@@ -2232,6 +2346,9 @@ public class VTOPService extends Service {
 
                                     @Override
                                     public void onComplete() {
+                                        com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance()
+                                                .recordSuccessfulRefresh(getApplicationContext(),
+                                                        com.salmanmalvasi.studentcc.sync.DataFreshnessManager.DATASET_PROFILE_COURSES);
                                         downloadTimetable();
                                     }
                                 });
@@ -2348,6 +2465,9 @@ public class VTOPService extends Service {
                         @Override
                         public void onComplete() {
                             android.util.Log.d("VTOPService", "Timetable saved successfully");
+                            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance()
+                                    .recordSuccessfulRefresh(getApplicationContext(),
+                                            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.DATASET_TIMETABLE);
                             downloadAttendance();
                         }
                     });
@@ -2848,6 +2968,9 @@ public class VTOPService extends Service {
      * unavailable.
      */
     private void downloadAttendance() {
+        attendanceSummaryHtml = null;
+        attendanceCourses = java.util.Collections.emptyList();
+        attendanceSlots = java.util.Collections.emptyList();
         updateProgress(R.string.downloading_attendance);
 
         // Check if WebView is still valid
@@ -2888,7 +3011,21 @@ public class VTOPService extends Service {
                 "  };" +
                 "})();";
 
+        final android.os.Handler timeoutHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable watchdog = () -> {
+            if (settled.compareAndSet(false, true)) {
+                android.util.Log.w("VTOPService", "Attendance WebView AJAX timed out; falling back to fast HTTP");
+                fetchAttendanceViaFastHTTPOrSkip(sharedPreferences.getString("last_csrf", ""), activeSyncAccount());
+            }
+        };
+        timeoutHandler.postDelayed(watchdog, 15000);
+
         webView.evaluateJavascript(script, resultJson -> {
+            timeoutHandler.removeCallbacks(watchdog);
+            if (!settled.compareAndSet(false, true)) {
+                return;
+            }
             try {
                 String cleanJson = (resultJson != null) ? resultJson.trim() : "";
                 if (cleanJson.startsWith("\"") && cleanJson.endsWith("\"")) {
@@ -2917,10 +3054,17 @@ public class VTOPService extends Service {
                 }
 
                 if (!csrf.isEmpty()) {
-                    this.sharedPreferences.edit()
+                    if (!authId.trim().isEmpty() && SettingsRepository.getAuthorizedUsername(this).isEmpty()) {
+                        SettingsRepository.recordAuthenticatedUsername(this, authId.trim());
+                    }
+                    SharedPreferences.Editor editor = this.sharedPreferences.edit()
                             .putString("last_csrf", csrf)
-                            .putString("username", authId)
-                            .apply();
+                            .putString("username", authId);
+                    if (!authId.trim().isEmpty()
+                            && this.sharedPreferences.getString("last_vtop_semester_owner", "").trim().isEmpty()) {
+                        editor.putString("last_vtop_semester_owner", authId.trim().toUpperCase(Locale.US));
+                    }
+                    editor.apply();
                 }
 
                 final String finalCsrf = csrf;
@@ -2998,637 +3142,226 @@ public class VTOPService extends Service {
      * Parse attendance HTML table from VTOP response
      */
     private void parseAttendanceHTML(String htmlResponse) {
-        try {
-            android.util.Log.d("VTOPService",
-                    "HTML Response Preview: " + htmlResponse.substring(0, Math.min(500, htmlResponse.length())));
-            android.util.Log.d("VTOPService", "Starting HTML parsing - Total length: " + htmlResponse.length());
-
-            // Unescape HTML entities - the response contains escaped HTML
-            String unescapedHtml = htmlResponse;
-            // Handle unicode escapes: \u003C = < and \u003E = >
-            unescapedHtml = unescapedHtml.replace("\\u003C", "<");
-            unescapedHtml = unescapedHtml.replace("\\u003E", ">");
-            unescapedHtml = unescapedHtml.replace("\\u003c", "<");
-            unescapedHtml = unescapedHtml.replace("\\u003e", ">");
-            unescapedHtml = unescapedHtml.replace("\\r", "\r");
-            unescapedHtml = unescapedHtml.replace("\\n", "\n");
-
-            android.util.Log.d("VTOPService", "Unescaped HTML length: " + unescapedHtml.length());
-
-            // Parse HTML with JSoup
-            org.jsoup.nodes.Document doc = org.jsoup.Jsoup.parse(unescapedHtml);
-            android.util.Log.d("VTOPService", "HTML parsed successfully");
-
-            // The div with id="getStudentDetails" contains the table (not the table itself)
-            org.jsoup.nodes.Element container = doc.getElementById("getStudentDetails");
-            android.util.Log.d("VTOPService", "Container lookup: " + (container != null ? "FOUND" : "NOT FOUND"));
-
-            org.jsoup.nodes.Element table = null;
-
-            if (container != null) {
-                // Find the actual table within the container
-                table = container.selectFirst("table");
-                android.util.Log.d("VTOPService",
-                        "Table lookup in container: " + (table != null ? "FOUND" : "NOT FOUND"));
-            } else {
-                // Fallback: search for table directly in document
-                android.util.Log.d("VTOPService", "Container is null, searching for table directly in document");
-                org.jsoup.select.Elements allTables = doc.select("table");
-                android.util.Log.d("VTOPService", "Found " + allTables.size() + " tables in document");
-                if (allTables.size() > 0) {
-                    table = allTables.get(0);
-                    android.util.Log.d("VTOPService", "Using first table found");
-                }
-            }
-
-            if (table == null) {
-                android.util.Log.w("VTOPService", "No attendance table found, proceeding to detailed attendance");
-                android.util.Log.d("VTOPService", "Full HTML length: " + htmlResponse.length());
-                android.util.Log.d("VTOPService",
-                        "HTML snippet: " + htmlResponse.substring(0, Math.min(2000, htmlResponse.length())));
-                downloadDetailedAttendance();
-                return;
-            }
-
-            android.util.Log.d("VTOPService", "Successfully found attendance table");
-
-            // Find column indices from header row - look for both thead and tr > th
-            org.jsoup.select.Elements headers = table.select("th");
-            android.util.Log.d("VTOPService", "Found " + headers.size() + " header cells");
-
-            int courseTypeIdx = -1, slotIdx = -1, attendedIdx = -1, totalIdx = -1, percentageIdx = -1;
-
-            for (int i = 0; i < headers.size(); i++) {
-                String heading = headers.get(i).text().toLowerCase();
-                android.util.Log.d("VTOPService", "Header[" + i + "]: " + heading);
-                if (heading.contains("course") && heading.contains("type")) {
-                    courseTypeIdx = i;
-                } else if (heading.contains("slot")) {
-                    slotIdx = i;
-                } else if (heading.contains("attended")) {
-                    attendedIdx = i;
-                } else if (heading.contains("total")) {
-                    totalIdx = i;
-                } else if (heading.contains("percentage")) {
-                    percentageIdx = i;
-                }
-            }
-
-            android.util.Log.d("VTOPService", String.format("Columns - Type:%d Slot:%d Attended:%d Total:%d Pct:%d",
-                    courseTypeIdx, slotIdx, attendedIdx, totalIdx, percentageIdx));
-
-            // Parse table rows (handle both tbody and direct tr elements)
-            org.jsoup.select.Elements rows = table.select("tr");
-            android.util.Log.d("VTOPService", "Found " + rows.size() + " table rows total");
-
-            // Skip header row (first tr with th elements)
-            List<Attendance> attendance = new ArrayList<>();
-            int attendedClasses = 0;
-            int totalClasses = 0;
-            int rowCount = 0;
-
-            for (int i = 0; i < rows.size(); i++) {
-                org.jsoup.select.Elements cells = rows.get(i).select("td");
-                org.jsoup.select.Elements headerCells = rows.get(i).select("th");
-
-                // Skip header rows (rows with th elements instead of td)
-                if (headerCells.size() > 0) {
-                    android.util.Log.d("VTOPService",
-                            "Row " + i + " is header row (has " + headerCells.size() + " th cells), skipping");
-                    continue;
-                }
-
-                // Skip empty rows
-                if (cells.size() == 0) {
-                    android.util.Log.d("VTOPService", "Row " + i + " has no td cells, skipping");
-                    continue;
-                }
-
-                if (cells.size() < 10) {
-                    android.util.Log.d("VTOPService",
-                            "Row " + i + " has only " + cells.size() + " cells (need at least 10), skipping");
-                    continue; // Skip invalid rows
-                }
-
-                android.util.Log.d("VTOPService", "Row " + i + " has " + cells.size() + " td cells, processing...");
-
-                try {
-                    Attendance item = new Attendance();
-                    item.id = i + 1;
-
-                    // Extract course type
-                    String courseTypeText = cells.get(courseTypeIdx).text().trim();
-                    int courseType = courseTypeText.toLowerCase().contains("lab") ? Course.TYPE_LAB
-                            : Course.TYPE_THEORY;
-
-                    // Extract slot (first part if multiple slots like "A1+TA1")
-                    String slotText = cells.get(slotIdx).text().trim();
-                    String[] slots = slotText.split("\\+");
-                    String slot = slots.length > 0 ? slots[0].trim() : slotText;
-
-                    item.courseId = this.getCourseId(slot, courseType);
-
-                    // Extract attendance numbers
-                    String attendedText = cells.get(attendedIdx).text().trim();
-                    String totalText = cells.get(totalIdx).text().trim();
-
-                    item.attended = attendedText.isEmpty() ? null : Integer.parseInt(attendedText);
-                    item.total = totalText.isEmpty() ? null : Integer.parseInt(totalText);
-
-                    if (item.attended != null && item.total != null && item.total != 0) {
-                        // Calculate with 2 decimal precision
-                        item.percentage = (int) Math.round((item.attended * 10000.0) / item.total) / 100;
-                        attendedClasses += item.attended;
-                        totalClasses += item.total;
-
-                        android.util.Log.d("VTOPService", String.format(
-                                "Row %d: Slot=%s CourseType=%s Attended=%d Total=%d Percentage=%d%%",
-                                i, slot, courseType == Course.TYPE_LAB ? "LAB" : "THEORY",
-                                item.attended, item.total, item.percentage));
-                    }
-
-                    attendance.add(item);
-                    rowCount++;
-
-                } catch (Exception e) {
-                    android.util.Log.w("VTOPService", "Row parse error at " + i + ": " + e.getMessage());
-                    e.printStackTrace();
-                }
-            }
-
-            // Calculate overall attendance with 2 decimal precision
-            float overallAttendance = 0.0f;
-            if (totalClasses != 0) {
-                overallAttendance = Math.round((attendedClasses * 10000.0) / totalClasses) / 100.0f;
-            }
-
-            android.util.Log.d("VTOPService", String.format("Attendance - Attended:%d Total:%d Overall:%.2f%%",
-                    attendedClasses, totalClasses, overallAttendance));
-
-            // Save to preferences
-            sharedPreferences.edit()
-                    .putFloat("overallAttendance", overallAttendance)
-                    .putInt("attendedClasses", attendedClasses)
-                    .putInt("totalClasses", totalClasses)
-                    .apply();
-
-            // Save to database
-            AttendanceDao attendanceDao = appDatabase.attendanceDao();
-            Observable<Object> deleteObs = Observable.fromCompletable(attendanceDao.delete());
-            Observable<Object> insertObs = Observable.fromCompletable(attendanceDao.insert(attendance));
-
-            Observable.concat(deleteObs, insertObs)
-                    .subscribeOn(Schedulers.single())
-                    .observeOn(AndroidSchedulers.mainThread())
-                    .subscribe(new Observer<Object>() {
-                        @Override
-                        public void onSubscribe(@NonNull Disposable d) {
-                        }
-
-                        @Override
-                        public void onNext(@NonNull Object o) {
-                        }
-
-                        @Override
-                        public void onError(@NonNull Throwable e) {
-                            android.util.Log.e("VTOPService", "Error saving attendance: " + e.getMessage());
-                            downloadDetailedAttendance();
-                        }
-
-                        @Override
-                        public void onComplete() {
-                            Intent dataUpdatedIntent = new Intent("DATA_UPDATED").setPackage(getPackageName());
-                            sendBroadcast(dataUpdatedIntent);
-                            downloadDetailedAttendance();
-                        }
-                    });
-
-        } catch (Exception e) {
-            android.util.Log.e("VTOPService", "HTML parse error: " + e.getMessage(), e);
-            downloadDetailedAttendance();
-        }
-    }
-
-    /**
-     * Function to download detailed attendance records for each course.
-     */
-    private void downloadDetailedAttendance() {
-        updateProgress(R.string.downloading_attendance);
-
-        // First, get all the attendance data with view links
-        webView.evaluateJavascript("(function() {" +
-                "var data = '_csrf=' + $('input[name=\"_csrf\"]').val() + '&semesterSubId=' + '" + semesterID
-                + "' + '&authorizedID=' + $('#authorizedIDX').val();" +
-                "var response = {" +
-                "    courses: []" +
-                "};" +
-                "$.ajax({" +
-                "    type : 'POST'," +
-                "    url : 'processViewStudentAttendance'," +
-                "    data : data," +
-                "    async: false," +
-                "    success : function(res) {" +
-                "        var doc = new DOMParser().parseFromString(res, 'text/html');" +
-                "        var table = doc.getElementById('getStudentDetails');" +
-                "        if (!table) return;" +
-                "        var rows = table.getElementsByTagName('tr');" +
-                "        for (var i = 1; i < rows.length; i++) {" +
-                "            var cells = rows[i].getElementsByTagName('td');" +
-                "            if (cells.length < 14) continue;" +
-                "            var courseCode = cells[1].innerText.trim();" +
-                "            var courseTitle = cells[2].innerText.trim();" +
-                "            var courseType = cells[3].innerText.trim();" +
-                "            var slot = cells[4].innerText.trim().split('+')[0].trim();" +
-                "            var viewLink = cells[13].getElementsByTagName('a')[0];" +
-                "            if (viewLink && viewLink.getAttribute('onclick')) {" +
-                "                var onclick = viewLink.getAttribute('onclick');" +
-                "                var match = onclick.match(/processViewAttendanceDetail\\('([^']+)','([^']+)'\\)/);" +
-                "                if (match) {" +
-                "                    response.courses.push({" +
-                "                        courseCode: courseCode," +
-                "                        courseTitle: courseTitle," +
-                "                        courseType: courseType," +
-                "                        slot: slot," +
-                "                        classId: match[1]," +
-                "                        slotName: match[2]" +
-                "                    });" +
-                "                }" +
-                "            }" +
-                "        }" +
-                "    }" +
-                "});" +
-                "return response;" +
-                "})();", responseString -> {
-                    try {
-                        JSONObject response = new JSONObject(responseString);
-                        JSONArray coursesArray = response.getJSONArray("courses");
-
-                        if (coursesArray.length() == 0) {
-                            // No detailed attendance data available, proceed to marks
-                            downloadMarks();
-                            return;
-                        }
-
-                        // Process each course's detailed attendance
-                        processDetailedAttendanceForCourses(coursesArray, 0);
-
-                    } catch (Exception e) {
-                        android.util.Log.e("VTOPService", "Error processing detailed attendance courses", e);
-                        downloadMarks(); // Continue with marks download on error
-                    }
-                });
-    }
-
-    /**
-     * Recursively process detailed attendance for each course
-     */
-    private void processDetailedAttendanceForCourses(JSONArray coursesArray, int index) {
-        if (index >= coursesArray.length()) {
-            // All courses processed, now add fallback OD estimates for missing courses
-            addFallbackODEstimatesForMissingCourses(() -> {
-                // Then broadcast final OD count update
-                broadcastODCountUpdate();
-                // Proceed to marks download
-                downloadMarks();
-            });
+        final String expectedAccount = activeSyncAccount();
+        final String expectedSemester = semesterID;
+        if (!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(this, expectedAccount,
+                expectedSemester)) {
+            android.util.Log.w("VTOPService", "Attendance parse skipped because account/semester changed");
+            com.salmanmalvasi.studentcc.planning.AcademicRepository.endSync(this);
+            endService(true);
             return;
         }
-
-        try {
-            JSONObject courseInfo = coursesArray.getJSONObject(index);
-            String classId = courseInfo.getString("classId");
-            String slotName = courseInfo.getString("slotName");
-            String slot = courseInfo.getString("slot");
-            String courseType = courseInfo.getString("courseType");
-
-            // Get course ID
-            int courseTypeInt = Course.TYPE_THEORY;
-            if (courseType.toLowerCase().contains("lab")) {
-                courseTypeInt = Course.TYPE_LAB;
-            }
-            Integer courseId = getCourseId(slot, courseTypeInt);
-
-            if (courseId == null) {
-                // Skip this course if we can't find the courseId
-                processDetailedAttendanceForCourses(coursesArray, index + 1);
-                return;
-            }
-
-            // Fetch detailed attendance for this course
-            fetchDetailedAttendanceForCourse(classId, slotName, courseId, () -> {
-                // Continue with next course
-                processDetailedAttendanceForCourses(coursesArray, index + 1);
-            });
-
-        } catch (Exception e) {
-            android.util.Log.e("VTOPService", "Error processing course at index " + index, e);
-            // Continue with next course on error
-            processDetailedAttendanceForCourses(coursesArray, index + 1);
+        if (this.appDatabase == null) {
+            this.appDatabase = AppDatabase.getInstance(getApplicationContext());
         }
-    }
-
-    /**
-     * Broadcast OD count update after processing detailed attendance
-     */
-    private void broadcastODCountUpdate() {
-        AppDatabase appDatabase = AppDatabase.getInstance(this);
-        // Fetch records, courses, and slots to compute weighted OD count
+        attendanceSummaryHtml = htmlResponse;
         io.reactivex.rxjava3.core.Single.zip(
-                appDatabase.attendanceRecordDao().getAll(),
-                appDatabase.coursesDao().getAllCourses(),
-                appDatabase.coursesDao().getAllSlots(),
-                (records, courses, slots) -> new Object[] { records, courses, slots })
+                appDatabase.coursesDao().getAllCourses(), appDatabase.coursesDao().getAllSlots(),
+                (courses, slots) -> {
+                    attendanceCourses = courses;
+                    attendanceSlots = slots;
+                    return com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.parseAttendanceSummary(htmlResponse,
+                            courses, slots);
+                })
                 .subscribeOn(Schedulers.single())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(result -> {
-                    @SuppressWarnings("unchecked")
-                    java.util.List<AttendanceRecord> records = (java.util.List<AttendanceRecord>) ((Object[]) result)[0];
-                    @SuppressWarnings("unchecked")
-                    java.util.List<com.salmanmalvasi.studentcc.models.Course> courses = (java.util.List<com.salmanmalvasi.studentcc.models.Course>) ((Object[]) result)[1];
-                    @SuppressWarnings("unchecked")
-                    java.util.List<com.salmanmalvasi.studentcc.models.Slot> slots = (java.util.List<com.salmanmalvasi.studentcc.models.Slot>) ((Object[]) result)[2];
-
-                    java.util.Map<Integer, String> courseCodeById = new java.util.HashMap<>();
-                    for (com.salmanmalvasi.studentcc.models.Course c : courses) {
-                        courseCodeById.put(c.id, c.code != null ? c.code : "");
+                    if (!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(this, expectedAccount,
+                            expectedSemester)) {
+                        android.util.Log.w("VTOPService", "Attendance save skipped because account/semester changed");
+                        com.salmanmalvasi.studentcc.planning.AcademicRepository.endSync(this);
+                        endService(true);
+                        return;
                     }
-                    java.util.Map<Integer, java.util.List<String>> slotsByCourseId = new java.util.HashMap<>();
-                    for (com.salmanmalvasi.studentcc.models.Slot s : slots) {
-                        if (s.courseId != null && s.slot != null && !s.slot.isEmpty()) {
-                            slotsByCourseId.computeIfAbsent(s.courseId, k -> new java.util.ArrayList<>()).add(s.slot);
-                        }
-                    }
-
-                    java.util.Map<String, Integer> weightByCourseDate = new java.util.HashMap<>();
-                    boolean debugOd = true;
-                    for (AttendanceRecord record : records) {
-                        if (record.status == null)
-                            continue;
-                        String status = record.status.trim().toLowerCase();
-                        boolean isOD = status.equals("od") || status.equals("on duty") || status.contains("od")
-                                || status.contains("on duty") || status.contains("duty");
-                        if (!isOD)
-                            continue;
-
-                        String dateKey = record.dateString != null ? record.dateString : String.valueOf(record.date);
-                        String key = (record.courseId != null ? record.courseId : -1) + "|" + dateKey;
-
-                        int weight = 1;
-                        String reason = "lecture-default";
-                        if (record.courseId != null) {
-                            String code = courseCodeById.getOrDefault(record.courseId, "");
-                            java.util.List<String> courseSlots = slotsByCourseId.get(record.courseId);
-
-                            boolean isLabDouble = code != null && code.endsWith("P") && !(code.startsWith("BSTS"));
-                            boolean eActsAsLab = false;
-                            if (!isLabDouble && code != null && code.endsWith("E") && courseSlots != null) {
-                                for (String raw : courseSlots) {
-                                    String s = raw.replaceAll("\\s", "");
-                                    if (s.matches(".*L\\d+.*")) {
-                                        eActsAsLab = true;
+                    if (result.attendances.isEmpty()) {
+                        // Reset cached aggregate only when Room also has no attendance (e.g. switched to
+                        // an archived/empty semester). Preserve valid rows if current semester HTML glitch.
+                        appDatabase.attendanceDao().getAll()
+                                .subscribeOn(Schedulers.single())
+                                .observeOn(AndroidSchedulers.mainThread())
+                                .subscribe(dbRows -> {
+                                    if (dbRows == null || dbRows.isEmpty()) {
+                                        sharedPreferences.edit()
+                                                .putFloat("overallAttendance", 0f)
+                                                .putInt("attendedClasses", 0)
+                                                .putInt("totalClasses", 0)
+                                                .commit();
+                                        sendBroadcast(new Intent("DATA_UPDATED").setPackage(getPackageName()));
                                     }
-                                }
-                            }
-
-                            if (isLabDouble || eActsAsLab) {
-                                weight = 2;
-                                reason = isLabDouble ? "code-P" : "E-acts-as-Lab(Lx)";
-                            }
-                        }
-                        if (debugOd) {
-                            String codeLog = record.courseId != null ? courseCodeById.get(record.courseId) : "null";
-                            java.util.List<String> slotLog = record.courseId != null
-                                    ? slotsByCourseId.get(record.courseId)
-                                    : null;
-                            android.util.Log.d("ODCalc",
-                                    "OD key=" + key + ", code=" + codeLog + ", slots=" + String.valueOf(slotLog)
-                                            + ", status=" + status + ", weight=" + weight + ", reason=" + reason);
-                        }
-                        Integer prev = weightByCourseDate.get(key);
-                        if (prev == null || weight > prev) {
-                            weightByCourseDate.put(key, weight);
-                        }
+                                    downloadDetailedAttendance();
+                                }, ignored -> downloadDetailedAttendance());
+                        return;
                     }
-
-                    int odUsedWeighted = 0;
-                    for (Integer w : weightByCourseDate.values()) {
-                        odUsedWeighted += (w != null ? w : 0);
-                    }
-
-                    if (debugOd) {
-                        android.util.Log.d("ODCalc", "Final weighted OD used=" + odUsedWeighted + ", unique keys="
-                                + weightByCourseDate.size());
-                    }
-
-                    Intent intent = new Intent("OD_COUNT_UPDATED").setPackage(getPackageName());
-                    intent.putExtra("odUsed", odUsedWeighted);
-                    sendBroadcast(intent);
-                }, throwable -> {
-                    android.util.Log.e("VTOPService", "Error calculating weighted OD count", throwable);
+                    io.reactivex.rxjava3.core.Completable.fromAction(() -> appDatabase.runInTransaction(() -> {
+                        if (!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(this, expectedAccount,
+                                expectedSemester))
+                            throw new IllegalStateException("Selected account or semester changed");
+                        appDatabase.attendanceDao().delete().blockingAwait();
+                        appDatabase.attendanceDao().insert(result.attendances).blockingAwait();
+                        if (!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(this, expectedAccount,
+                                expectedSemester))
+                            throw new IllegalStateException("Selected account or semester changed");
+                    }))
+                            .subscribeOn(Schedulers.single())
+                            .observeOn(AndroidSchedulers.mainThread())
+                            .subscribe(() -> {
+                                planningAttendanceWritten = true;
+                                com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance()
+                                        .recordSuccessfulRefresh(getApplicationContext(),
+                                                com.salmanmalvasi.studentcc.sync.DataFreshnessManager.DATASET_ATTENDANCE_SUMMARY);
+                                io.reactivex.rxjava3.core.Completable
+                                        .fromAction(() -> com.salmanmalvasi.studentcc.planning.AcademicRepository
+                                                .completeIngestion(this, expectedAccount, expectedSemester))
+                                        .subscribeOn(Schedulers.single()).subscribe(() -> {
+                                        }, ignored -> {
+                                        });
+                                sharedPreferences.edit().putFloat("overallAttendance", result.overallAttendance)
+                                        .putInt("attendedClasses", result.attendedClasses)
+                                        .putInt("totalClasses", result.totalClasses).apply();
+                                sendBroadcast(new Intent("DATA_UPDATED").setPackage(getPackageName()));
+                                downloadDetailedAttendance();
+                            }, error -> {
+                                android.util.Log.w("VTOPService", "Attendance save failed: " + error.getMessage());
+                                downloadDetailedAttendance();
+                            });
+                }, error -> {
+                    android.util.Log.w("VTOPService", "Attendance parse failed: " + error.getMessage());
+                    downloadDetailedAttendance();
                 });
     }
 
     /**
-     * Add fallback OD estimates for courses that don't have detailed attendance
-     * links
+     * Reuse the same summary response so detail links agree with the displayed
+     * counts.
      */
-    private void addFallbackODEstimatesForMissingCourses(Runnable onComplete) {
-        // Get current detailed attendance records count
-        AppDatabase appDatabase = AppDatabase.getInstance(this);
-        appDatabase.attendanceRecordDao().getAll()
-                .subscribeOn(Schedulers.single())
-                .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(currentRecords -> {
-                    // Get total classes from main attendance
-                    android.content.SharedPreferences sharedPreferences = android.preference.PreferenceManager
-                            .getDefaultSharedPreferences(this);
-                    int totalClassesFromMain = sharedPreferences.getInt("totalClasses", 0);
-                    int attendedClassesFromMain = sharedPreferences.getInt("attendedClasses", 0);
+    private void downloadDetailedAttendance() {
+        updateProgress(R.string.downloading_attendance);
+        if (webView == null || isWebViewDestroyed || attendanceSummaryHtml == null) {
+            downloadMarks();
+            return;
+        }
+        List<com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.DetailedAttendanceLink> links = com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers
+                .parseDetailedAttendanceLinks(attendanceSummaryHtml);
+        if (links.isEmpty()) {
+            downloadMarks();
+            return;
+        }
+        processDetailedAttendanceForCourses(links, 0);
+    }
 
-                    int currentDetailedRecords = currentRecords.size();
-                    int missingRecords = totalClassesFromMain - currentDetailedRecords;
+    private void processDetailedAttendanceForCourses(
+            List<com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.DetailedAttendanceLink> links, int index) {
+        if (index >= links.size()) {
+            downloadMarks();
+            return;
+        }
+        com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.DetailedAttendanceLink link = links.get(index);
+        Integer courseId = com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.resolveCourseId(
+                attendanceCourses, attendanceSlots, link.slot,
+                "Lab".equalsIgnoreCase(link.courseType) ? Course.TYPE_LAB : Course.TYPE_THEORY, link.courseCode);
+        if (courseId == null) {
+            processDetailedAttendanceForCourses(links, index + 1);
+            return;
+        }
+        fetchDetailedAttendanceForCourse(link, courseId, () -> processDetailedAttendanceForCourses(links, index + 1));
+    }
 
-                    if (missingRecords > 0) {
-                        // For missing records, we can estimate that some might be OD
-                        // Based on the pattern from detailed records, estimate OD percentage
-                        int currentODCount = 0;
-                        for (AttendanceRecord record : currentRecords) {
-                            if (record.status != null && record.status.trim().toLowerCase().equals("on duty")) {
-                                currentODCount++;
-                            }
-                        }
-
-                        double odPercentageInDetailed = currentDetailedRecords > 0
-                                ? (double) currentODCount / currentDetailedRecords
-                                : 0.1; // fallback 10%
-                        int estimatedAdditionalOD = (int) Math.round(missingRecords * odPercentageInDetailed);
-
-                        // Create dummy OD records for the estimated count
-                        if (estimatedAdditionalOD > 0) {
-                            List<AttendanceRecord> estimatedODRecords = new ArrayList<>();
-                            for (int i = 0; i < estimatedAdditionalOD; i++) {
-                                AttendanceRecord odRecord = new AttendanceRecord();
-                                odRecord.courseId = -1; // Special ID for estimated records
-                                odRecord.status = "On Duty";
-                                odRecord.session = "Estimated";
-                                odRecord.dateString = "Estimated-" + (i + 1);
-                                odRecord.date = System.currentTimeMillis();
-                                odRecord.remarks = "Estimated OD from course without detailed attendance";
-                                estimatedODRecords.add(odRecord);
-                            }
-
-                            // Insert estimated records
-                            appDatabase.attendanceRecordDao().insertAll(estimatedODRecords)
-                                    .subscribeOn(Schedulers.single())
-                                    .observeOn(AndroidSchedulers.mainThread())
-                                    .subscribe(() -> {
-                                        onComplete.run();
-                                    }, error -> {
-                                        android.util.Log.e("VTOPService", "Error adding estimated OD records", error);
-                                        onComplete.run();
-                                    });
-                        } else {
-                            onComplete.run();
-                        }
-                    } else {
-                        onComplete.run();
-                    }
+    /**
+     * Read VTOP's own OD count; missing responses retain the previous verified
+     * snapshot.
+     */
+    /**
+     * Cache VTOP's reported count and reasons before the rest of login/sync can
+     * complete.
+     */
+    private void downloadOfficialOdDetails(Runnable onComplete) {
+        appDatabase.attendanceRecordDao().deleteLegacyOdEstimates().subscribeOn(Schedulers.single())
+                .subscribe(() -> {
                 }, error -> {
-                    android.util.Log.e("VTOPService", "Error checking missing courses", error);
-                    onComplete.run();
                 });
+        final String expectedAccount = SettingsRepository.getAuthorizedUsername(this);
+        final String expectedSemester = semesterID;
+        final String csrf = sharedPreferences.getString("last_csrf", "");
+        final String cookies = CookieManager.getInstance().getCookie(SettingsRepository.VTOP_BASE_URL);
+        final String userAgent = webView != null && !isWebViewDestroyed ? webView.getSettings().getUserAgentString()
+                : sharedPreferences.getString("authorisedUserAgent", sharedPreferences.getString("userAgent", null));
+        this.notification.setContentText(getString(R.string.official_od_syncing));
+        this.notificationManager.notify(SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD, this.notification.build());
+        compositeDisposable
+                .add(com.salmanmalvasi.studentcc.helpers.OfficialOdRepository.getInstance(getApplicationContext())
+                        .refreshForAuthenticatedSession(expectedAccount, expectedSemester, csrf, cookies, userAgent)
+                        .observeOn(AndroidSchedulers.mainThread())
+                        .subscribe(summary -> {
+                            sendBroadcast(new Intent("OD_COUNT_UPDATED").setPackage(getPackageName()));
+                            onComplete.run();
+                        }, error -> {
+                            android.util.Log.w("VTOPService",
+                                    "OD sync did not finish (" + error.getClass().getSimpleName() + ": "
+                                            + error.getMessage() + "); retaining the last official result");
+                            onComplete.run();
+                        }));
     }
 
     /**
      * Fetch detailed attendance for a specific course
      */
-    private void fetchDetailedAttendanceForCourse(String classId, String slotName, Integer courseId,
-            Runnable onComplete) {
-        webView.evaluateJavascript("(function() {" +
-                "var data = '_csrf=' + $('input[name=\"_csrf\"]').val() + '&authorizedID=' + $('#authorizedIDX').val() + '&classId=' + '"
-                + classId + "' + '&slotName=' + '" + slotName + "';" +
-                "var response = {" +
-                "    records: []" +
-                "};" +
-                "$.ajax({" +
-                "    type : 'POST'," +
-                "    url : 'processViewAttendanceDetail'," +
-                "    data : data," +
-                "    async: false," +
-                "    success : function(res) {" +
-                "        var doc = new DOMParser().parseFromString(res, 'text/html');" +
-                "        var tables = doc.getElementsByTagName('table');" +
-                "        for (var t = 0; t < tables.length; t++) {" +
-                "            var table = tables[t];" +
-                "            if (table.className && table.className.includes('table')) {" +
-                "                var rows = table.getElementsByTagName('tr');" +
-                "                for (var i = 1; i < rows.length; i++) {" +
-                "                    var cells = rows[i].getElementsByTagName('td');" +
-                "                    if (cells.length >= 5) {" +
-                "                        var dateStr = cells[1].innerText.trim();" +
-                "                        var status = cells[4].innerText.trim();" +
-                "                        if (dateStr && status && dateStr !== 'Date') {" +
-                "                            response.records.push({" +
-                "                                date: dateStr," +
-                "                                status: status" +
-                "                            });" +
-                "                        }" +
-                "                    }" +
-                "                }" +
-                "                break;" +
-                "            }" +
-                "        }" +
-                "    }" +
-                "});" +
-                "return response;" +
-                "})();", responseString -> {
-                    try {
-                        JSONObject response = new JSONObject(responseString);
-                        JSONArray recordsArray = response.getJSONArray("records");
-                        List<AttendanceRecord> attendanceRecords = new ArrayList<>();
-
-                        for (int i = 0; i < recordsArray.length(); i++) {
-                            JSONObject recordObj = recordsArray.getJSONObject(i);
-
-                            AttendanceRecord record = new AttendanceRecord();
-                            record.courseId = courseId;
-                            record.dateString = recordObj.getString("date");
-                            record.status = recordObj.getString("status");
-                            // Store slot name to differentiate E-course lecture vs lab in detailed view
-                            try {
-                                record.remarks = slotName;
-                            } catch (Exception ignored) {
-                            }
-
-                            // Try to parse date
-                            try {
-                                SimpleDateFormat dateFormat = new SimpleDateFormat("dd-MMM-yyyy", Locale.ENGLISH);
-                                Date parsedDate = dateFormat.parse(record.dateString);
-                                if (parsedDate != null) {
-                                    record.date = parsedDate.getTime();
-                                }
-                            } catch (Exception dateE) {
-                                // If date parsing fails, use current time as fallback
-                                record.date = System.currentTimeMillis();
-                            }
-
-                            // Set session info based on slot
-                            try {
-                                if (slotName != null && slotName.replaceAll("\\s", "").matches(".*L\\d+.*")) {
-                                    record.session = "Lab";
-                                } else {
-                                    record.session = "Class";
-                                }
-                            } catch (Exception ignored) {
-                                record.session = "Class";
-                            }
-
-                            attendanceRecords.add(record);
-                        }
-
-                        if (!attendanceRecords.isEmpty()) {
-                            // Save detailed attendance records to database
-                            AttendanceRecordDao attendanceRecordDao = appDatabase.attendanceRecordDao();
-                            Observable<Object> clearObservable = Observable
-                                    .fromCompletable(attendanceRecordDao.clearByCourse(courseId));
-                            Observable<Object> insertObservable = Observable
-                                    .fromCompletable(attendanceRecordDao.insertAll(attendanceRecords));
-
-                            Observable
-                                    .concat(clearObservable, insertObservable)
-                                    .subscribeOn(Schedulers.single())
-                                    .observeOn(AndroidSchedulers.mainThread())
-                                    .subscribe(new Observer<Object>() {
-                                        @Override
-                                        public void onSubscribe(@NonNull Disposable d) {
-                                        }
-
-                                        @Override
-                                        public void onNext(@NonNull Object o) {
-                                        }
-
-                                        @Override
-                                        public void onError(@NonNull Throwable e) {
-                                            android.util.Log.e("VTOPService", "Error saving detailed attendance", e);
-                                            onComplete.run(); // Continue even on error
-                                        }
-
-                                        @Override
-                                        public void onComplete() {
-                                            android.util.Log.d("VTOPService", "Saved " + attendanceRecords.size()
-                                                    + " detailed attendance records for course " + courseId);
-                                            onComplete.run();
-                                        }
-                                    });
-                        } else {
-                            onComplete.run();
-                        }
-
-                    } catch (Exception e) {
-                        android.util.Log.e("VTOPService", "Error processing detailed attendance response", e);
-                        onComplete.run(); // Continue even on error
-                    }
-                });
+    private void fetchDetailedAttendanceForCourse(
+            com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.DetailedAttendanceLink link,
+            Integer courseId, Runnable onComplete) {
+        if (webView == null || isWebViewDestroyed) {
+            onComplete.run();
+            return;
+        }
+        JSONObject parameters = new JSONObject(link.requestParameters(
+                sharedPreferences.getString("last_csrf", ""), activeSyncAccount(), semesterID));
+        String script = "(function() { var html = ''; try { var data = " + parameters.toString() + ";"
+                + "data._csrf = $('input[name=\"_csrf\"]').val() || data._csrf;"
+                + "data.authorizedID = $('#authorizedIDX').val() || $('#authorizedID').val() || data.authorizedID;"
+                + "$.ajax({type:'POST', url:'processViewAttendanceDetail', data:data, async:false,"
+                + "success:function(res){html=res || '';}, error:function(){html='';}}); } catch(e) {} return html; })();";
+        final android.os.Handler timeoutHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable finishOnce = () -> {
+            timeoutHandler.removeCallbacksAndMessages(null);
+            if (settled.compareAndSet(false, true)) {
+                onComplete.run();
+            }
+        };
+        timeoutHandler.postDelayed(() -> {
+            android.util.Log.w("VTOPService", "Detailed attendance request timed out for " + link.courseCode);
+            finishOnce.run();
+        }, 12000);
+        webView.evaluateJavascript(script, responseString -> {
+            try {
+                if (settled.get()) {
+                    return;
+                }
+                Object response = new org.json.JSONTokener(responseString).nextValue();
+                if (!(response instanceof String)) {
+                    finishOnce.run();
+                    return;
+                }
+                List<AttendanceRecord> records = com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers
+                        .parseDetailedAttendanceRecords((String) response, courseId, link.slotName);
+                if (records.isEmpty()) {
+                    finishOnce.run();
+                    return;
+                }
+                appDatabase.attendanceRecordDao().clearByCourse(courseId)
+                        .andThen(appDatabase.attendanceRecordDao().insertAll(records))
+                        .subscribeOn(Schedulers.single())
+                        .observeOn(AndroidSchedulers.mainThread())
+                        .subscribe(() -> {
+                            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance()
+                                    .recordSuccessfulRefresh(getApplicationContext(),
+                                            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.DATASET_DETAILED_ATTENDANCE);
+                            finishOnce.run();
+                        }, error -> finishOnce.run());
+            } catch (Exception error) {
+                android.util.Log.w("VTOPService", "Detailed attendance response could not be parsed");
+                finishOnce.run();
+            }
+        });
     }
 
     /**
@@ -3691,7 +3424,8 @@ public class VTOPService extends Service {
                 "        var courseTypeIndex, slotIndex, classNumberIndex, courseSystemIndex;" +
                 "        for (var i = 0; i < headings.length; ++i) {" +
                 "            var heading = headings[i].innerText.toLowerCase();" +
-                "            if (heading.includes('class') && (heading.includes('nbr') || heading.includes('number') || heading.includes('id'))) {" +
+                "            if (heading.includes('class') && (heading.includes('nbr') || heading.includes('number') || heading.includes('id'))) {"
+                +
                 "                classNumberIndex = i;" +
                 "            } else if (heading.includes('course') && heading.includes('system')) {" +
                 "                courseSystemIndex = i;" +
@@ -3706,8 +3440,10 @@ public class VTOPService extends Service {
                 +
                 "            var courseType = (rawCourseType.includes('lab')) ? 'lab' : ((rawCourseType.includes('project')) ? 'project' : 'theory');"
                 +
-                "            var classNumber = classNumberIndex === undefined ? null : rows[i].getElementsByTagName('td')[classNumberIndex].innerText.trim();" +
-                "            var courseSystem = courseSystemIndex === undefined ? null : rows[i].getElementsByTagName('td')[courseSystemIndex].innerText.trim();" +
+                "            var classNumber = classNumberIndex === undefined ? null : rows[i].getElementsByTagName('td')[classNumberIndex].innerText.trim();"
+                +
+                "            var courseSystem = courseSystemIndex === undefined ? null : rows[i].getElementsByTagName('td')[courseSystemIndex].innerText.trim();"
+                +
                 "            var slot = rows[i++].getElementsByTagName('td')[slotIndex].innerText.split('+')[0].trim();"
                 +
                 "            var innerTable = rows[i].getElementsByTagName('table')[0];" +
@@ -3748,8 +3484,10 @@ public class VTOPService extends Service {
                 "                var weightedValue = parseFloat(innerCells[weightageIndex].innerText);" +
                 "                mark.weightage = Number.isFinite(weightedValue) ? weightedValue : null;" +
                 "                mark.max_weightage = parseFloat(innerCells[maxWeightageIndex].innerText) || null;" +
-                "                mark.average = averageIndex === undefined ? null : parseFloat(innerCells[averageIndex].innerText) || null;" +
-                "                mark.status = statusIndex === undefined ? null : innerCells[statusIndex].innerText.trim();" +
+                "                mark.average = averageIndex === undefined ? null : parseFloat(innerCells[averageIndex].innerText) || null;"
+                +
+                "                mark.status = statusIndex === undefined ? null : innerCells[statusIndex].innerText.trim();"
+                +
                 "                response.marks.push(mark);" +
                 "                titleIndex += innerHeadings.length;" +
                 "                scoreIndex += innerHeadings.length;" +
@@ -3801,13 +3539,14 @@ public class VTOPService extends Service {
 
                             Course linkedCourse = courseType == Course.TYPE_LAB ? this.labCourses.get(mark.courseId)
                                     : courseType == Course.TYPE_PROJECT ? this.projectCourses.get(mark.courseId)
-                                    : this.theoryCourses.get(mark.courseId);
+                                            : this.theoryCourses.get(mark.courseId);
                             String classNumber = this.getStringValue(markObject, "class_id");
                             if (linkedCourse != null && classNumber != null && !classNumber.trim().isEmpty()) {
                                 linkedCourse.vtopClassId = classNumber.trim();
                                 linkedCourse.semesterId = this.semesterID;
                                 String courseSystem = this.getStringValue(markObject, "course_system");
-                                if (courseSystem != null) linkedCourse.courseSystem = courseSystem;
+                                if (courseSystem != null)
+                                    linkedCourse.courseSystem = courseSystem;
                             }
 
                             String courseCode = this.getCourseCode(mark.courseId, courseType);
@@ -3842,7 +3581,7 @@ public class VTOPService extends Service {
                                                 !course.code.trim().isEmpty()) {
                                             alternativeCourseId = entry.getKey();
                                             alternativeCourseCode = course.code;
-                                                break;
+                                            break;
                                         }
                                     }
                                 }
@@ -3873,17 +3612,23 @@ public class VTOPService extends Service {
                                 }
                             }
                             // Empty/failed responses leave the assessment cache and its totals intact.
-                            if (marks.isEmpty()) return;
+                            if (marks.isEmpty())
+                                return;
                             MarksDao marksDao = appDatabase.marksDao();
                             List<Course> courses = appDatabase.coursesDao().getAllCourses().blockingGet();
                             List<Mark> snapshot = com.salmanmalvasi.studentcc.helpers.CumulativeMarksCalculator
-                                    .mergeMarks(marks.values(), marksDao.getRawMarks().blockingGet(), courses, previousCourses);
-                            if (snapshot.isEmpty()) return;
+                                    .mergeMarks(marks.values(), marksDao.getRawMarks().blockingGet(), courses,
+                                            previousCourses);
+                            if (snapshot.isEmpty())
+                                return;
                             Map<Integer, Mark> snapshotByIndex = new java.util.LinkedHashMap<>();
-                            for (int index = 0; index < snapshot.size(); index++) snapshotByIndex.put(index, snapshot.get(index));
+                            for (int index = 0; index < snapshot.size(); index++)
+                                snapshotByIndex.put(index, snapshot.get(index));
                             marksDao.insertMarks(snapshotByIndex).blockingAwait();
-                            marksDao.replaceCumulativeMarks(com.salmanmalvasi.studentcc.helpers.CumulativeMarksCalculator
-                                    .calculate(courses, snapshot), courses, previousCourses).blockingAwait();
+                            marksDao.replaceCumulativeMarks(
+                                    com.salmanmalvasi.studentcc.helpers.CumulativeMarksCalculator
+                                            .calculate(courses, snapshot),
+                                    courses, previousCourses).blockingAwait();
                         }))
                                 .subscribeOn(Schedulers.single())
                                 .observeOn(AndroidSchedulers.mainThread())
@@ -3895,10 +3640,13 @@ public class VTOPService extends Service {
                                     @Override
                                     public void onComplete() {
                                         if (!marks.isEmpty()) {
+                                            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance()
+                                                    .recordSuccessfulRefresh(getApplicationContext(),
+                                                            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.DATASET_MARKS);
                                             try {
                                                 com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager
                                                         .getInstance(getApplicationContext())
-                                                        .onSyncCompleted(username, semesterID);
+                                                        .onSyncCompleted(activeSyncAccount(), semesterID);
                                             } catch (Exception ignored) {
                                                 // Sharing is independent of the successful academic-data save.
                                             }
@@ -4010,13 +3758,15 @@ public class VTOPService extends Service {
                         JSONArray gradesArray = response.getJSONArray("grades");
 
                         String gpa = this.getStringValue(response, "gpa");
-                        if (gpa != null && !gpa.trim().isEmpty()) this.sharedPreferences.edit().putString("gpa", gpa).apply();
+                        if (gpa != null && !gpa.trim().isEmpty())
+                            this.sharedPreferences.edit().putString("gpa", gpa).apply();
 
                         Completable.fromAction(() -> appDatabase.runInTransaction(() -> {
                             MarksDao marksDao = appDatabase.marksDao();
                             for (int i = 0; i < gradesArray.length(); ++i) {
                                 JSONObject gradesObject = gradesArray.optJSONObject(i);
-                                if (gradesObject == null) continue;
+                                if (gradesObject == null)
+                                    continue;
                                 String courseCode = gradesObject.optString("course_code", "").trim();
                                 String grade = gradesObject.optString("grade", "").trim();
                                 if (!courseCode.isEmpty() && !grade.isEmpty() && !"null".equalsIgnoreCase(grade)) {
@@ -4059,45 +3809,52 @@ public class VTOPService extends Service {
                 + "' + '&authorizedID=' + $('#authorizedIDX').val() + '&_csrf=' + $('input[name=\"_csrf\"]').val();" +
                 "var response = {html: ''};" +
                 "try { $.ajax({type:'POST', url:'examinations/doSearchExamScheduleForStudent'," +
-                "data:data, async:false, success:function(res) { response.html = typeof res === 'string' ? res : ''; }}); } catch(e) {}" +
+                "data:data, async:false, success:function(res) { response.html = typeof res === 'string' ? res : ''; }}); } catch(e) {}"
+                +
                 "return response; })();", responseString -> {
-            try {
-                JSONObject response = new JSONObject(responseString);
-                List<Course> courses = new ArrayList<>();
-                if (theoryCourses != null) courses.addAll(theoryCourses.values());
-                if (labCourses != null) courses.addAll(labCourses.values());
-                if (projectCourses != null) courses.addAll(projectCourses.values());
-                Map<String, Integer> courseIdBySlot = new HashMap<>();
-                if (theorySlots != null) {
-                    for (Slot slot : theorySlots.values()) courseIdBySlot.put(slot.slot, slot.courseId);
-                }
-                com.salmanmalvasi.studentcc.sync.ExamScheduleParser.Result schedule =
-                        com.salmanmalvasi.studentcc.sync.ExamScheduleParser.parse(response.optString("html"), courses, courseIdBySlot);
-                android.util.Log.i("VTOPService", "Exam schedule: parsed=" + schedule.exams.size()
-                        + ", rejected=" + schedule.rejectedRows + ", recognized=" + schedule.recognized);
-                if (!schedule.hasUsableSchedule()) {
-                    downloadProctor();
-                    return;
-                }
-                ExamsDao examsDao = appDatabase.examsDao();
-                io.reactivex.rxjava3.core.Completable.fromAction(() -> appDatabase.runInTransaction(() -> {
-                    examsDao.deleteAll().blockingAwait();
-                    examsDao.insert(schedule.exams).blockingAwait();
-                }))
-                        .subscribeOn(Schedulers.single())
-                        .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(() -> {
-                            SettingsRepository.setExamNotifications(getApplicationContext(), schedule.exams);
+                    try {
+                        JSONObject response = new JSONObject(responseString);
+                        List<Course> courses = new ArrayList<>();
+                        if (theoryCourses != null)
+                            courses.addAll(theoryCourses.values());
+                        if (labCourses != null)
+                            courses.addAll(labCourses.values());
+                        if (projectCourses != null)
+                            courses.addAll(projectCourses.values());
+                        Map<String, Integer> courseIdBySlot = new HashMap<>();
+                        if (theorySlots != null) {
+                            for (Slot slot : theorySlots.values())
+                                courseIdBySlot.put(slot.slot, slot.courseId);
+                        }
+                        com.salmanmalvasi.studentcc.sync.ExamScheduleParser.Result schedule = com.salmanmalvasi.studentcc.sync.ExamScheduleParser
+                                .parse(response.optString("html"), courses, courseIdBySlot);
+                        android.util.Log.i("VTOPService", "Exam schedule: parsed=" + schedule.exams.size()
+                                + ", rejected=" + schedule.rejectedRows + ", recognized=" + schedule.recognized);
+                        if (!schedule.hasUsableSchedule()) {
                             downloadProctor();
-                        }, error -> {
-                            android.util.Log.w("VTOPService", "Exam schedule could not be saved; retained previous timetable");
-                            downloadProctor();
-                        });
-            } catch (Exception e) {
-                android.util.Log.w("VTOPService", "Exam schedule response unavailable; retained previous timetable");
-                downloadProctor();
-            }
-        });
+                            return;
+                        }
+                        ExamsDao examsDao = appDatabase.examsDao();
+                        io.reactivex.rxjava3.core.Completable.fromAction(() -> appDatabase.runInTransaction(() -> {
+                            examsDao.deleteAll().blockingAwait();
+                            examsDao.insert(schedule.exams).blockingAwait();
+                        }))
+                                .subscribeOn(Schedulers.single())
+                                .observeOn(AndroidSchedulers.mainThread())
+                                .subscribe(() -> {
+                                    SettingsRepository.setExamNotifications(getApplicationContext(), schedule.exams);
+                                    downloadProctor();
+                                }, error -> {
+                                    android.util.Log.w("VTOPService",
+                                            "Exam schedule could not be saved; retained previous timetable");
+                                    downloadProctor();
+                                });
+                    } catch (Exception e) {
+                        android.util.Log.w("VTOPService",
+                                "Exam schedule response unavailable; retained previous timetable");
+                        downloadProctor();
+                    }
+                });
     }
 
     /**
@@ -4814,6 +4571,9 @@ public class VTOPService extends Service {
                                 .subscribe(() -> {
                                     android.util.Log.d("VTOPService",
                                             "Saved " + calendarEvents.size() + " events for " + month);
+                                    com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance()
+                                            .recordSuccessfulRefresh(getApplicationContext(),
+                                                    com.salmanmalvasi.studentcc.sync.DataFreshnessManager.DATASET_CALENDAR);
                                     // Continue with next month on main thread
                                     new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                                         downloadCalendarForMonths(months, index + 1);
@@ -5074,6 +4834,19 @@ public class VTOPService extends Service {
      * Function to make final changes before signing the user in.
      */
     private void finishUp() {
+        final String syncAccount = activeSyncAccount();
+        if (planningAttendanceWritten && !planningFinalizing) {
+            planningFinalizing = true;
+            io.reactivex.rxjava3.core.Completable
+                    .fromAction(() -> com.salmanmalvasi.studentcc.planning.AcademicRepository.completeIngestion(this,
+                            syncAccount, semesterID))
+                    .subscribeOn(Schedulers.single())
+                    .observeOn(AndroidSchedulers.mainThread())
+                    .subscribe(this::finishUp, error -> finishUp());
+            return;
+        }
+        com.salmanmalvasi.studentcc.planning.AcademicRepository.endSync(this);
+        com.salmanmalvasi.studentcc.planning.TimetableReminderScheduler.request(this);
         this.notification.setContentTitle(getString(R.string.completing_sync));
         this.notification.setProgress(0, 0, true);
         this.notification.setContentText(null);
@@ -5085,7 +4858,7 @@ public class VTOPService extends Service {
 
         try {
             com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager
-                    .getInstance(getApplicationContext()).onAcademicDataSyncCompleted(this.username);
+                    .getInstance(getApplicationContext()).onAcademicDataSyncCompleted(syncAccount);
         } catch (Exception ignored) {
             // Disclosed sharing is independent of completing the academic-data sync.
         }

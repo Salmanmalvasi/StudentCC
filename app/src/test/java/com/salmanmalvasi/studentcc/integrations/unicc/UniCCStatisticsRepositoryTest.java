@@ -47,6 +47,16 @@ public class UniCCStatisticsRepositoryTest {
                 new SharedPreferencesUniCCStatisticsCache(preferences), now::get, TTL);
     }
 
+    @Test public void stoppingSharingLocksCachedAndRefreshedUniCCStatistics() {
+        server.enqueue(new MockResponse().setBody(VALID));
+        assertTrue(fetch(false).hasStatistics());
+        repository = new UniCCStatisticsRepository(client,
+                new SharedPreferencesUniCCStatisticsCache(preferences), now::get, TTL, () -> "");
+        assertEquals(UniCCStatisticsResult.Status.SHARING_REQUIRED, fetch(false).status);
+        assertEquals(UniCCStatisticsResult.Status.SHARING_REQUIRED, fetch(true).status);
+        assertEquals(1, server.getRequestCount());
+    }
+
     private UniCCStatisticsResult fetch(boolean force) {
         return repository.getStatistics("SYNTHETIC_CLASS_1", "SEM_TEST_1", force).blockingGet();
     }

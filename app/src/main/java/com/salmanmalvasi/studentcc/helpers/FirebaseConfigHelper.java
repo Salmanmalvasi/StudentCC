@@ -21,6 +21,9 @@ public class FirebaseConfigHelper {
      * Initialize Firebase Remote Config
      */
     public static void initialize(Context context) {
+        if (remoteConfig != null) {
+            return;
+        }
         remoteConfig = FirebaseRemoteConfig.getInstance();
 
         FirebaseRemoteConfigSettings configSettings = new FirebaseRemoteConfigSettings.Builder()
@@ -41,6 +44,7 @@ public class FirebaseConfigHelper {
         defaultValues.put("sync_interval_minutes", 30L);
         defaultValues.put("show_beta_features", false);
         defaultValues.put("in_app_message_enabled", true);
+        defaultValues.put(Keys.MINIMUM_SUPPORTED_VERSION_CODE, 0L);
 
         remoteConfig.setDefaultsAsync(defaultValues);
 
@@ -51,23 +55,34 @@ public class FirebaseConfigHelper {
      * Fetch remote config values
      */
     public static void fetchAndActivate() {
+        fetchAndActivate(false, null);
+    }
+
+    public static void fetchAndActivate(boolean forceRefresh, Runnable onComplete) {
         if (remoteConfig == null) {
             Log.e(TAG, "Remote Config not initialized");
+            if (onComplete != null) onComplete.run();
             return;
         }
 
-        remoteConfig.fetchAndActivate()
-                .addOnCompleteListener(new OnCompleteListener<Boolean>() {
-                    @Override
-                    public void onComplete(Task<Boolean> task) {
-                        if (task.isSuccessful()) {
-                            boolean updated = task.getResult();
-                            Log.d(TAG, "Remote config fetch " + (updated ? "successful with updates" : "successful with no updates"));
-                        } else {
-                            Log.e(TAG, "Remote config fetch failed", task.getException());
-                        }
-                    }
-                });
+        Task<Boolean> task = forceRefresh
+                ? remoteConfig.fetch(0L).onSuccessTask(unused -> remoteConfig.activate())
+                : remoteConfig.fetchAndActivate();
+
+        task.addOnCompleteListener(new OnCompleteListener<Boolean>() {
+            @Override
+            public void onComplete(Task<Boolean> completed) {
+                if (completed.isSuccessful()) {
+                    boolean updated = Boolean.TRUE.equals(completed.getResult());
+                    Log.d(TAG, "Remote config fetch " + (updated ? "successful with updates" : "successful with no updates"));
+                } else {
+                    Log.e(TAG, "Remote config fetch failed", completed.getException());
+                }
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
+        });
     }
 
     /**
@@ -126,5 +141,6 @@ public class FirebaseConfigHelper {
         public static final String SYNC_INTERVAL_MINUTES = "sync_interval_minutes";
         public static final String SHOW_BETA_FEATURES = "show_beta_features";
         public static final String IN_APP_MESSAGE_ENABLED = "in_app_message_enabled";
+        public static final String MINIMUM_SUPPORTED_VERSION_CODE = "minimum_supported_version_code";
     }
 }

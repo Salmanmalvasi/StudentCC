@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+__pycache__
+.pytest_cache
+tests
+data
+secrets
+.env
+.env.*
+*.sqlite3*
+*.db*
+*.secret
+*-adminsdk-*.json
+firebase-admin.json
+cloudflare

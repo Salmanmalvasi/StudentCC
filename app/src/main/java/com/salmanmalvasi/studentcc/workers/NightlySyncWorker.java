@@ -52,7 +52,15 @@ public class NightlySyncWorker extends Worker {
             String authorizedId = SettingsRepository.getAuthorizedUsername(context);
             String userAgent = sharedPreferences.getString("userAgent", FastScraper.DEFAULT_USER_AGENT);
             String currentSemName = sharedPreferences.getString("semester", "");
-            String currentSemId = sharedPreferences.getString("semesterSubId", "");
+            String currentSemId = com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSemesterResolver.resolve(
+                    currentSemName,
+                    sharedPreferences.getString("semestersMapJson", ""),
+                    sharedPreferences.getString("semesterID", sharedPreferences.getString("semesterSubId", "")));
+            if (currentSemId.isEmpty()
+                    && (currentSemName == null || currentSemName.trim().isEmpty())
+                    && authorizedId.equals(sharedPreferences.getString("last_vtop_semester_owner", ""))) {
+                currentSemId = sharedPreferences.getString("last_vtop_semester_id", "");
+            }
 
             if (currentSemId.isEmpty()) {
                 currentSemId = "CURRENT_SEM";

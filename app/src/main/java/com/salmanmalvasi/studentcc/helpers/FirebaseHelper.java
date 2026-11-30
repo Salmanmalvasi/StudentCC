@@ -25,6 +25,7 @@ public class FirebaseHelper {
     private FirebaseStorage storage;
     private FirebaseMessaging messaging;
     private FirebaseInAppMessaging inAppMessaging;
+    private Context appContext;
 
     private FirebaseHelper() {
         // Private constructor for singleton
@@ -42,6 +43,9 @@ public class FirebaseHelper {
      */
     public void initializeFirebase(Context context) {
         try {
+            if (context != null) {
+                this.appContext = context.getApplicationContext();
+            }
             // Initialize Firebase Analytics
             firebaseAnalytics = FirebaseAnalytics.getInstance(context);
 
@@ -101,8 +105,14 @@ public class FirebaseHelper {
 
     /**
      * Subscribe to update notifications topic
+     * Subscribe to update notifications topic (isolated per build type: release -> update_notifications,
+     * test builds -> update_notifications_test).
      */
     public void subscribeToUpdateTopic() {
+        if (appContext != null) {
+            FirebaseMessagingHelper.getInstance(appContext).syncUpdateTopicSubscriptions();
+            return;
+        }
         if (messaging != null) {
             messaging.subscribeToTopic("update_notifications")
                 .addOnCompleteListener(task -> {
@@ -112,6 +122,18 @@ public class FirebaseHelper {
                     }
                     Log.d(TAG, msg);
                 });
+            FirebaseMessagingHelper.TopicSubscriptionPlan plan = FirebaseMessagingHelper.resolveTopicSubscriptionPlan(
+                    com.salmanmalvasi.studentcc.BuildConfig.BUILD_TYPE, false);
+            for (String topic : plan.subscribeTopics) {
+                messaging.subscribeToTopic(topic)
+                    .addOnCompleteListener(task -> {
+                        String msg = task.isSuccessful() ? "Subscribed to " + topic : "Failed to subscribe to " + topic;
+                        Log.d(TAG, msg);
+                    });
+            }
+            for (String topic : plan.unsubscribeTopics) {
+                messaging.unsubscribeFromTopic(topic);
+            }
         }
     }
 

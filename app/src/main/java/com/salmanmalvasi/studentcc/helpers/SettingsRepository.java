@@ -79,8 +79,7 @@ public class SettingsRepository {
     public static final String ABOUT_JSON_URL = GITHUB_BASE_URL + "/releases/latest/download/about.json";
     public static final String GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/Salmanmalvasi/StudentCC/releases/latest";
     public static final String DEFAULT_APK_URL = GITHUB_BASE_URL + "/releases/latest/download/StudentCC.apk";
-    private static final String DEFAULT_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+    private static final String DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
 
     public static final String VTOP_BASE_URL = "https://vtopcc.vit.ac.in/vtop";
     public static final String VTOP_API_BASE_URL = "https://vtopcc5.vit.ac.in";
@@ -109,7 +108,8 @@ public class SettingsRepository {
     }
 
     public static int getSystemTheme(Context context) {
-        int currentNightMode = context.getApplicationContext().getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        int currentNightMode = context.getApplicationContext().getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK;
 
         if (currentNightMode == Configuration.UI_MODE_NIGHT_YES) {
             return THEME_SYSTEM_NIGHT;
@@ -120,7 +120,8 @@ public class SettingsRepository {
 
     public static void applyDynamicColors(Activity activity, boolean amoledMode) {
         DynamicColorsOptions.Builder dynamicColorsOptions = new DynamicColorsOptions.Builder();
-        if (amoledMode) dynamicColorsOptions.setThemeOverlay(R.style.ThemeOverlay_VTOP_Amoled);
+        if (amoledMode)
+            dynamicColorsOptions.setThemeOverlay(R.style.ThemeOverlay_VTOP_Amoled);
         DynamicColors.applyToActivityIfAvailable(activity, dynamicColorsOptions.build());
     }
 
@@ -145,24 +146,192 @@ public class SettingsRepository {
     public static final String PREF_KEY_NATIVE_SYNC_ENABLED = "developer_native_sync_engine_enabled";
 
     public static boolean isNativeSyncEngineEnabled(Context context) {
-        if (context == null) return false;
+        if (context == null)
+            return false;
         return getSharedPreferences(context).getBoolean(PREF_KEY_NATIVE_SYNC_ENABLED, false);
     }
 
     public static void setNativeSyncEngineEnabled(Context context, boolean enabled) {
-        if (context == null) return;
+        if (context == null)
+            return;
         getSharedPreferences(context).edit().putBoolean(PREF_KEY_NATIVE_SYNC_ENABLED, enabled).apply();
     }
 
     public static void signOut(Context context) {
-        AppDatabase.deleteDatabase(context);
-        getSharedPreferences(context).edit().clear().apply();
+        if (context == null)
+            return;
+        Context appContext = context.getApplicationContext();
 
-        SharedPreferences encryptedSharedPreferences = getEncryptedSharedPreferences(context);
-
-        if (encryptedSharedPreferences != null) {
-            encryptedSharedPreferences.edit().clear().apply();
+        // Stop running sync / monitor services and cancel scheduled sync work first so
+        // they cannot
+        // write stale results back after the database and preferences are wiped.
+        for (Class<?> serviceClass : new Class<?>[] {
+                com.salmanmalvasi.studentcc.services.VTOPService.class,
+                com.salmanmalvasi.studentcc.services.QuickSyncService.class,
+                com.salmanmalvasi.studentcc.services.ClassTimeMonitorService.class
+        }) {
+            try {
+                appContext.stopService(new Intent(appContext, serviceClass));
+            } catch (Throwable ignored) {
+            }
         }
+        try {
+            androidx.work.WorkManager.getInstance(appContext).cancelAllWork();
+        } catch (Throwable ignored) {
+        }
+        try {
+            clearNotificationPendingIntents(appContext);
+        } catch (Throwable ignored) {
+        }
+
+        AppDatabase.deleteDatabase(appContext);
+
+        // Reset in-memory repository/helper singletons before clearing preferences.
+        HostelDataHelper.resetInstance();
+        OfficialOdRepository.resetInstance();
+        try {
+            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance().invalidateAll(appContext);
+        } catch (Throwable ignored) {
+        }
+        com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCStatisticsRepository.resetInstance();
+        com.salmanmalvasi.studentcc.integrations.unicc.UniCCStatisticsRepository.resetInstance();
+        com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager.resetInstance();
+
+        // Synchronously commit wipes across all account-scoped preference stores so
+        // that an
+        // immediate re-login with a different account never observes leftover state.
+        for (String prefName : new String[] {
+                "com.salmanmalvasi.studentcc",
+                "academic_snapshot_scope",
+                "dataset_freshness_prefs",
+                "attendance_planning_policy",
+                "attendance_local_plans",
+                "dated_schedule_overrides",
+                "multi_semester_analytics_pref",
+                "studentcc_sharing_outbox_v1",
+                "studentcc_class_statistics_v1",
+                "unicc_class_statistics_v1",
+                "MessTrackerPrefs"
+        }) {
+            try {
+                appContext.getSharedPreferences(prefName, Context.MODE_PRIVATE)
+                        .edit().clear().commit();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        SharedPreferences encryptedSharedPreferences = getEncryptedSharedPreferences(appContext);
+        if (encryptedSharedPreferences != null) {
+            encryptedSharedPreferences.edit().clear().commit();
+        }
+
+        // Drop WebView session cookies and storage so VTOP cannot auto-resume the
+        // previous user.
+        try {
+            android.webkit.CookieManager cookieManager = android.webkit.CookieManager.getInstance();
+            if (cookieManager != null) {
+                cookieManager.removeAllCookies(null);
+                cookieManager.flush();
+            }
+            android.webkit.WebStorage storage = android.webkit.WebStorage.getInstance();
+            if (storage != null) {
+                storage.deleteAllData();
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(appContext);
+            com.salmanmalvasi.studentcc.widgets.AttendanceWidget.updateAllWidgets(appContext);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Switches the selected semester synchronously in preferences, resets stale aggregate
+     * attendance counters from the previous semester, invalidates freshness/snapshot scope, and
+     * queues clearing active-semester Room tables on Schedulers.single().
+     */
+    public static boolean switchSemester(Context context, String selectedSemester) {
+        if (context == null || selectedSemester == null) return false;
+        Context appContext = context.getApplicationContext();
+        String trimmed = selectedSemester.trim();
+        if (trimmed.isEmpty()) return false;
+
+        SharedPreferences prefs = getSharedPreferences(appContext);
+        String current = prefs.getString("semester", "");
+        String currentTrimmed = current == null ? "" : current.trim();
+        String resolvedSemesterId = "";
+        String resolvedKey = trimmed;
+
+        String semMapJson = prefs.getString("semestersMapJson", "");
+        if (semMapJson != null && !semMapJson.trim().isEmpty()) {
+            try {
+                JSONObject map = new JSONObject(semMapJson);
+                if (map.has(trimmed)) {
+                    resolvedSemesterId = map.optString(trimmed, "").trim();
+                } else {
+                    java.util.Iterator<String> keys = map.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        if (key != null && key.trim().equalsIgnoreCase(trimmed)) {
+                            resolvedKey = key.trim();
+                            resolvedSemesterId = map.optString(key, "").trim();
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (resolvedKey.equals(currentTrimmed)
+                && (resolvedSemesterId.isEmpty()
+                        || resolvedSemesterId.equals(prefs.getString("semesterID", "")))) {
+            return false;
+        }
+
+        SharedPreferences.Editor editor = prefs.edit()
+                .putString("semester", resolvedKey)
+                .putFloat("overallAttendance", 0f)
+                .putInt("attendedClasses", 0)
+                .putInt("totalClasses", 0);
+        if (!resolvedSemesterId.isEmpty()) {
+            editor.putString("semesterID", resolvedSemesterId)
+                    .putString("semesterSubId", resolvedSemesterId)
+                    .putString("last_vtop_semester_id", resolvedSemesterId)
+                    .putString("last_vtop_semester_owner", getAuthorizedUsername(appContext));
+        } else {
+            editor.remove("semesterID")
+                    .remove("semesterSubId")
+                    .remove("last_vtop_semester_id");
+        }
+        editor.commit();
+
+        try {
+            appContext.getSharedPreferences("academic_snapshot_scope", Context.MODE_PRIVATE)
+                    .edit().clear().commit();
+        } catch (Throwable ignored) {
+        }
+        try {
+            com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance().invalidateAll(appContext);
+        } catch (Throwable ignored) {
+        }
+
+        io.reactivex.rxjava3.core.Completable.fromAction(() ->
+                AppDatabase.getInstance(appContext).clearActiveSemesterAcademicData())
+                .subscribeOn(Schedulers.single())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe(() -> {
+                    try {
+                        appContext.sendBroadcast(new Intent("DATA_UPDATED").setPackage(appContext.getPackageName()));
+                        com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(appContext);
+                        com.salmanmalvasi.studentcc.widgets.AttendanceWidget.updateAllWidgets(appContext);
+                    } catch (Throwable ignored) {
+                    }
+                }, error -> {});
+
+        return true;
     }
 
     public static SharedPreferences getSharedPreferences(Context context) {
@@ -180,33 +349,60 @@ public class SettingsRepository {
                     "credentials",
                     masterKey,
                     EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            );
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
         } catch (Exception e) {
             return null;
         }
     }
 
     public static String getAuthorizedUsername(Context context) {
-        if (context == null) return "";
+        if (context == null)
+            return "";
         try {
             SharedPreferences enc = getEncryptedSharedPreferences(context);
             if (enc != null) {
+                String verified = enc.getString("verified_username", "");
+                if (verified != null && !verified.trim().isEmpty()) {
+                    return verified.trim().toUpperCase(Locale.US);
+                }
+                // Migrate an existing signed-in installation without changing its participant
+                // ID.
                 String u = enc.getString("username", "");
-                if (u != null && !u.trim().isEmpty()) {
+                if (isSignedIn(context) && u != null && !u.trim().isEmpty()) {
                     String clean = u.trim().toUpperCase(Locale.US);
-                    getSharedPreferences(context).edit().putString("username", clean).apply();
+                    enc.edit().putString("verified_username", clean).commit();
+                    getSharedPreferences(context).edit().putString("verified_username", clean).apply();
                     return clean;
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
 
         try {
-            String u = getSharedPreferences(context).getString("username", "");
+            String u = getSharedPreferences(context).getString("verified_username", "");
+            if ((u == null || u.trim().isEmpty()) && isSignedIn(context)) {
+                u = getSharedPreferences(context).getString("username", "");
+            }
             return u != null ? u.trim().toUpperCase(Locale.US) : "";
         } catch (Exception ignored) {
             return "";
         }
+    }
+
+    /**
+     * Called after VTOP authentication succeeds, never when credentials are merely
+     * entered.
+     */
+    public static void recordAuthenticatedUsername(Context context, String username) {
+        if (context == null || username == null || username.trim().isEmpty())
+            return;
+        String account = username.trim().toUpperCase(Locale.US);
+        SharedPreferences encrypted = getEncryptedSharedPreferences(context);
+        if (encrypted == null || !encrypted.edit().putString("verified_username", account).commit()) {
+            throw new IllegalStateException("Authenticated account could not be saved");
+        }
+        getSharedPreferences(context).edit().putString("verified_username", account)
+                .putString("username", account).commit();
     }
 
     public static boolean hasPermission(Context context, String permission) {
@@ -244,35 +440,55 @@ public class SettingsRepository {
         return true; // For Android 12 and below, notifications are enabled by default
     }
 
+    private static final String UPDATE_STATE_PREFS = "app_update_state_prefs";
+    private static final String KEY_CACHED_RELEASE_JSON = "cached_release_json";
+    private static final String KEY_NOTIF_PROMPT_COUNT = "notif_permission_prompt_count";
+    private static final String KEY_NOTIF_LAST_PROMPT_MS = "notif_permission_last_prompt_ms";
+    private static final String KEY_NOTIF_DONT_ASK = "notif_permission_dont_ask";
+
     public static Observable<JSONObject> fetchAboutJson(boolean useVersion) {
         return Observable.fromCallable(() -> {
-                    try {
-                        JSONObject about;
-                        if (useVersion) {
-                            try {
-                                JSONObject release = downloadJson(GITHUB_LATEST_RELEASE_URL);
-                                String metadataUrl = GitHubReleaseMetadata.aboutAssetUrl(release);
-                                JSONObject metadata = null;
-                                if (!metadataUrl.isEmpty()) {
-                                    try { metadata = downloadJson(metadataUrl); } catch (Exception ignored) {}
-                                }
-                                about = GitHubReleaseMetadata.fromRelease(release, metadata);
-                            } catch (Exception unavailable) {
-                                // Keep older releases and GitHub API rate limiting compatible.
-                                about = downloadJson(ABOUT_JSON_URL);
-                            }
-                        } else {
-                            about = downloadJson(ABOUT_JSON_URL);
-                        }
-                        if (!about.has("authorisedUserAgent")) about.put("authorisedUserAgent", DEFAULT_USER_AGENT);
-                        cacheAboutJson(about);
-                        return about;
-                    } catch (Exception ignored) {
-                        return new JSONObject();
-                    }
-                })
+            try {
+                return fetchAboutJsonOrThrow(useVersion);
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        })
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread());
+    }
+
+    public static Observable<JSONObject> fetchLatestReleaseStrict() {
+        return Observable.fromCallable(() -> fetchAboutJsonOrThrow(true))
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread());
+    }
+
+    private static JSONObject fetchAboutJsonOrThrow(boolean useVersion) throws Exception {
+        JSONObject about;
+        if (useVersion) {
+            try {
+                JSONObject release = downloadJson(GITHUB_LATEST_RELEASE_URL);
+                String metadataUrl = GitHubReleaseMetadata.aboutAssetUrl(release);
+                JSONObject metadata = null;
+                if (!metadataUrl.isEmpty()) {
+                    try {
+                        metadata = downloadJson(metadataUrl);
+                    } catch (Exception ignored) {
+                    }
+                }
+                about = GitHubReleaseMetadata.fromRelease(release, metadata);
+            } catch (Exception unavailable) {
+                // Keep older releases and GitHub API rate limiting compatible.
+                about = downloadJson(ABOUT_JSON_URL);
+            }
+        } else {
+            about = downloadJson(ABOUT_JSON_URL);
+        }
+        if (!about.has("authorisedUserAgent"))
+            about.put("authorisedUserAgent", DEFAULT_USER_AGENT);
+        cacheAboutJson(about);
+        return about;
     }
 
     private static JSONObject downloadJson(String urlString) throws Exception {
@@ -286,7 +502,7 @@ public class SettingsRepository {
         connection.setInstanceFollowRedirects(true);
 
         try (InputStream inputStream = connection.getInputStream();
-             InputStreamReader reader = new InputStreamReader(inputStream)) {
+                InputStreamReader reader = new InputStreamReader(inputStream)) {
             StringBuilder response = new StringBuilder();
             char[] buffer = new char[1024];
             int read;
@@ -312,6 +528,76 @@ public class SettingsRepository {
         if (GitHubReleaseMetadata.isTrustedApkUrl(about.optString("downloadUrl"))) {
             editor.putString("about_download_url", about.optString("downloadUrl"))
                     .putString("about_apk_sha256", about.optString("sha256", ""));
+            getUpdateStatePreferences(context).edit()
+                    .putString(KEY_CACHED_RELEASE_JSON, about.toString())
+                    .apply();
+        }
+        editor.apply();
+    }
+
+    public static SharedPreferences getUpdateStatePreferences(Context context) {
+        return context.getApplicationContext().getSharedPreferences(UPDATE_STATE_PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static JSONObject getCachedReleaseFallback(Context context) {
+        if (context == null) return null;
+        String raw = getUpdateStatePreferences(context).getString(KEY_CACHED_RELEASE_JSON, "");
+        if (raw == null || raw.trim().isEmpty()) return null;
+        try {
+            JSONObject cached = new JSONObject(raw);
+            if (GitHubReleaseMetadata.isNewer(cached, BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME)) {
+                return cached;
+            }
+            getUpdateStatePreferences(context).edit().remove(KEY_CACHED_RELEASE_JSON).apply();
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    public static boolean shouldRequestNotificationPermissionOnLaunch(
+            boolean isTiramisuOrAbove,
+            boolean alreadyGranted,
+            boolean mandatoryUpdateBlocking,
+            int promptCount,
+            long lastPromptMs,
+            boolean dontAskAgain,
+            long nowMs) {
+        if (!isTiramisuOrAbove || alreadyGranted || mandatoryUpdateBlocking || dontAskAgain) {
+            return false;
+        }
+        if (promptCount <= 0) {
+            return true;
+        }
+        // Ask at most once more automatically after at least 7 days unless user declined permanently.
+        long sevenDaysMs = 7L * 24L * 60L * 60L * 1000L;
+        return promptCount < 2 && (nowMs - lastPromptMs) >= sevenDaysMs;
+    }
+
+    public static boolean shouldPromptForNotificationPermission(Context context, boolean mandatoryUpdateBlocking) {
+        if (context == null) return false;
+        boolean tiramisuOrAbove = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+        boolean granted = hasNotificationPermission(context);
+        SharedPreferences prefs = getUpdateStatePreferences(context);
+        return shouldRequestNotificationPermissionOnLaunch(
+                tiramisuOrAbove,
+                granted,
+                mandatoryUpdateBlocking,
+                prefs.getInt(KEY_NOTIF_PROMPT_COUNT, 0),
+                prefs.getLong(KEY_NOTIF_LAST_PROMPT_MS, 0L),
+                prefs.getBoolean(KEY_NOTIF_DONT_ASK, false),
+                System.currentTimeMillis()
+        );
+    }
+
+    public static void recordNotificationPermissionPrompt(Context context, boolean suppressedByUser) {
+        if (context == null) return;
+        SharedPreferences prefs = getUpdateStatePreferences(context);
+        int count = prefs.getInt(KEY_NOTIF_PROMPT_COUNT, 0);
+        SharedPreferences.Editor editor = prefs.edit()
+                .putInt(KEY_NOTIF_PROMPT_COUNT, count + 1)
+                .putLong(KEY_NOTIF_LAST_PROMPT_MS, System.currentTimeMillis());
+        if (suppressedByUser) {
+            editor.putBoolean(KEY_NOTIF_DONT_ASK, true);
         }
         editor.apply();
     }
@@ -370,8 +656,11 @@ public class SettingsRepository {
         context.startActivity(intent);
     }
 
-    public static void downloadFile(Context context, String filePath, String fileName, String mimetype, Uri uri, String cookie) {
-        Toast.makeText(context, Html.fromHtml(context.getString(R.string.downloading_file, fileName), Html.FROM_HTML_MODE_LEGACY), Toast.LENGTH_SHORT).show();
+    public static void downloadFile(Context context, String filePath, String fileName, String mimetype, Uri uri,
+            String cookie) {
+        Toast.makeText(context,
+                Html.fromHtml(context.getString(R.string.downloading_file, fileName), Html.FROM_HTML_MODE_LEGACY),
+                Toast.LENGTH_SHORT).show();
 
         DownloadManager.Request request = new DownloadManager.Request(uri);
         String encodedFilePath = Uri.encode("StudentCC/" + filePath + "/" + fileName);
@@ -379,7 +668,8 @@ public class SettingsRepository {
         request.allowScanningByMediaScanner();
         request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, encodedFilePath);
         request.setMimeType(mimetype);
-        request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE | DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE
+                | DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
         request.setTitle(fileName);
 
         DownloadManager downloadManager = (DownloadManager) context.getSystemService(DOWNLOAD_SERVICE);
@@ -405,8 +695,7 @@ public class SettingsRepository {
         Bitmap bitmap = Bitmap.createBitmap(
                 drawable.getIntrinsicWidth(),
                 drawable.getIntrinsicHeight(),
-                Bitmap.Config.ARGB_8888
-        );
+                Bitmap.Config.ARGB_8888);
 
         Canvas canvas = new Canvas(bitmap);
         drawable.setBounds(0, 0, canvas.getWidth(), canvas.getHeight());
@@ -416,13 +705,15 @@ public class SettingsRepository {
     }
 
     public static void clearNotificationPendingIntents(Context context) {
+        com.salmanmalvasi.studentcc.planning.TimetableReminderScheduler.cancel(context);
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         SharedPreferences sharedPreferences = getSharedPreferences(context);
         Intent notificationIntent = new Intent(context, TimetableNotificationReceiver.class);
 
         int alarmCount = sharedPreferences.getInt("alarmCount", 0);
         while (alarmCount >= 0) {
-            PendingIntent pendingIntent = PendingIntent.getBroadcast(context, --alarmCount, notificationIntent, PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(context, --alarmCount, notificationIntent,
+                    PendingIntent.FLAG_IMMUTABLE);
             alarmManager.cancel(pendingIntent);
         }
 
@@ -430,88 +721,7 @@ public class SettingsRepository {
     }
 
     public static void setTimetableNotifications(Context context, Timetable timetable) throws ParseException {
-        AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-        Calendar calendar = Calendar.getInstance();
-        Intent notificationIntent = new Intent(context, TimetableNotificationReceiver.class);
-        SharedPreferences sharedPreferences = getSharedPreferences(context);
-
-        SimpleDateFormat hour24 = new SimpleDateFormat("HH:mm", Locale.ENGLISH);
-        SimpleDateFormat dateFormat = new SimpleDateFormat("dd-MM-yyyy", Locale.ENGLISH);
-
-        int alarmCount = sharedPreferences.getInt("alarmCount", 0);
-        int day = calendar.get(Calendar.DAY_OF_WEEK) - 1;
-
-        Integer[] slots = {
-                timetable.sunday,
-                timetable.monday,
-                timetable.tuesday,
-                timetable.wednesday,
-                timetable.thursday,
-                timetable.friday,
-                timetable.saturday
-        };
-
-        Date today = dateFormat.parse(dateFormat.format(calendar.getTime()));
-        Date now = hour24.parse(hour24.format(calendar.getTime()));
-
-        for (int i = 0; i < slots.length; ++i) {
-            if (slots[i] == null) {
-                continue;
-            }
-
-            assert today != null;
-            Calendar alarm = Calendar.getInstance();
-            alarm.setTime(today);
-
-            if (i == day) {
-                Date startTime = hour24.parse(timetable.startTime);
-                assert startTime != null;
-
-                if (startTime.before(now)) {
-                    alarm.add(Calendar.DATE, 7);
-                }
-            } else if (i > day) {
-                alarm.add(Calendar.DATE, i - day);
-            } else {
-                alarm.add(Calendar.DATE, 7 - day + i);
-            }
-
-            alarm.set(Calendar.HOUR_OF_DAY, Integer.parseInt(timetable.startTime.split(":")[0]));
-            alarm.set(Calendar.MINUTE, Integer.parseInt(timetable.startTime.split(":")[1]));
-            alarm.set(Calendar.SECOND, 0);
-            alarm.set(Calendar.MILLISECOND, 0);
-
-            // Schedule exact alarms for the next 8 occurrences (8 weeks) of each class slot.
-            // Using setExactAndAllowWhileIdle because setRepeating is inexact on Android 6+ and
-            // can be deferred by hours due to Doze mode — which is why class notifications weren't firing.
-            for (int week = 0; week < 8; week++) {
-                if (alarm.getTimeInMillis() > System.currentTimeMillis()) {
-                    PendingIntent pendingIntent = PendingIntent.getBroadcast(context, alarmCount++,
-                            notificationIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alarm.getTimeInMillis(), pendingIntent);
-                    } else {
-                        alarmManager.setExact(AlarmManager.RTC_WAKEUP, alarm.getTimeInMillis(), pendingIntent);
-                    }
-
-                    // Also schedule the 30-min early reminder
-                    Calendar earlyAlarm = (Calendar) alarm.clone();
-                    earlyAlarm.add(Calendar.MINUTE, -30);
-                    if (earlyAlarm.getTimeInMillis() > System.currentTimeMillis()) {
-                        PendingIntent earlyPendingIntent = PendingIntent.getBroadcast(context, alarmCount++,
-                                notificationIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, earlyAlarm.getTimeInMillis(), earlyPendingIntent);
-                        } else {
-                            alarmManager.setExact(AlarmManager.RTC_WAKEUP, earlyAlarm.getTimeInMillis(), earlyPendingIntent);
-                        }
-                    }
-                }
-                alarm.add(Calendar.DATE, 7); // advance to same slot next week
-            }
-        }
-
-        sharedPreferences.edit().putInt("alarmCount", alarmCount).apply();
+        com.salmanmalvasi.studentcc.planning.TimetableReminderScheduler.request(context);
     }
 
     public static void setExamNotifications(Context context, List<Exam> exams) {
@@ -535,7 +745,8 @@ public class SettingsRepository {
             alarm.setTime(new Date(exam.startTime));
             alarm.add(Calendar.MINUTE, -30);
 
-            PendingIntent pendingIntent = PendingIntent.getBroadcast(context, alarmCount++, notificationIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(context, alarmCount++, notificationIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             alarmManager.setExact(AlarmManager.RTC_WAKEUP, alarm.getTimeInMillis(), pendingIntent);
         }
 
@@ -543,22 +754,26 @@ public class SettingsRepository {
     }
 
     /**
-     * WARNING: This function is to be used ONLY for the purpose of testing and not in production.
-     * This function returns a naive OkHttpClient that accepts any and all certificates,
+     * WARNING: This function is to be used ONLY for the purpose of testing and not
+     * in production.
+     * This function returns a naive OkHttpClient that accepts any and all
+     * certificates,
      * and hence can lead to attacks.
      */
     @Deprecated
-    @SuppressLint({"BadHostnameVerifier", "CustomX509TrustManager", "TrustAllX509TrustManager"})
+    @SuppressLint({ "BadHostnameVerifier", "CustomX509TrustManager", "TrustAllX509TrustManager" })
     public static OkHttpClient getNaiveOkHttpClient() {
         try {
-            TrustManager[] trustAllCertificates = new TrustManager[]{
+            TrustManager[] trustAllCertificates = new TrustManager[] {
                     new X509TrustManager() {
                         @Override
-                        public void checkClientTrusted(java.security.cert.X509Certificate[] x509Certificates, String s) {
+                        public void checkClientTrusted(java.security.cert.X509Certificate[] x509Certificates,
+                                String s) {
                         }
 
                         @Override
-                        public void checkServerTrusted(java.security.cert.X509Certificate[] x509Certificates, String s) {
+                        public void checkServerTrusted(java.security.cert.X509Certificate[] x509Certificates,
+                                String s) {
                         }
 
                         public X509Certificate[] getAcceptedIssuers() {

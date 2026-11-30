@@ -45,8 +45,10 @@ public class PerformanceFragment extends Fragment {
     private TextView lastUpdated;
     private MarksAccordionAdapter marksAdapter;
     private RecyclerView.Adapter<?> contentAdapter;
+    private AppDatabase observedDatabase;
     private MarksDao marksDao;
     private Disposable marksRequest;
+    private androidx.room.InvalidationTracker.Observer academicChanges;
 
     @Nullable
     @Override
@@ -77,7 +79,8 @@ public class PerformanceFragment extends Fragment {
         appBarLayout.addOnOffsetChangedListener((bar, offset) -> {
             if (header.getHeight() > 0) header.setAlpha(Math.max(0, 1f + (float) offset / header.getHeight()));
         });
-        marksDao = AppDatabase.getInstance(requireContext().getApplicationContext()).marksDao();
+        observedDatabase = AppDatabase.getInstance(requireContext().getApplicationContext());
+        marksDao = observedDatabase.marksDao();
         marksAdapter = new MarksAccordionAdapter();
         marksAdapter.setOnCourseExpandListener((course, displayedMarks) -> {
             markCourseAsRead(course, displayedMarks);
@@ -91,6 +94,12 @@ public class PerformanceFragment extends Fragment {
             loadMarksData();
             updateLastUpdated();
         });
+        academicChanges=new androidx.room.InvalidationTracker.Observer("marks","cumulative_marks","courses") {
+            @Override public void onInvalidated(java.util.Set<String> tables){
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(()->{if(marksRecycler!=null){loadMarksData();updateLastUpdated();}});
+            }
+        };
+        observedDatabase.getInvalidationTracker().addObserver(academicChanges);
         updateLastUpdated();
         loadMarksData();
     }
@@ -115,7 +124,9 @@ public class PerformanceFragment extends Fragment {
                                 getString(R.string.marks_screen_empty), null));
                         return;
                     }
-                    marksAdapter.setMarks(snapshot.marks, snapshot.courses, snapshot.cumulativeMarks);
+                    java.util.List<Course.AllData> displayedCourses = new java.util.ArrayList<>(snapshot.courses);
+                    if(getArguments()!=null && getArguments().getInt("course_id",-1)>=0){int selectedCourseId=getArguments().getInt("course_id");displayedCourses.removeIf(c->c.courseId==null||c.courseId!=selectedCourseId);}
+                    marksAdapter.setMarks(snapshot.marks, displayedCourses, snapshot.cumulativeMarks);
                     showContent(marksAdapter);
                     LocalCacheMetrics.getInstance().recordScreenOpen("PerformanceFragment", System.currentTimeMillis() - openedAt, true);
                 }, error -> {
@@ -177,6 +188,14 @@ public class PerformanceFragment extends Fragment {
 
     @Override
     public void onDestroyView() {
+        if (academicChanges != null && observedDatabase != null && observedDatabase.isOpen()) {
+            try {
+                observedDatabase.getInvalidationTracker().removeObserver(academicChanges);
+            } catch (Throwable ignored) {
+            }
+        }
+        academicChanges = null;
+        observedDatabase = null;
         viewSubscriptions.clear();
         marksRequest = null;
         if (marksAdapter != null) marksAdapter.release();

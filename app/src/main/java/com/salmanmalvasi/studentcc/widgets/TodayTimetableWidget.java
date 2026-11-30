@@ -33,9 +33,9 @@ public class TodayTimetableWidget extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
-        for (int widgetId : appWidgetIds) {
-            updateAppWidget(context, appWidgetManager, widgetId);
-        }
+        PendingResult pending=goAsync();
+        io.reactivex.rxjava3.core.Completable.fromAction(()->{for(int widgetId:appWidgetIds)renderAppWidget(context,appWidgetManager,widgetId);})
+            .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io()).doFinally(pending::finish).subscribe(()->{},e->android.util.Log.w("TimetableWidget","Unable to refresh dated timetable",e));
     }
 
     @Override
@@ -64,10 +64,14 @@ public class TodayTimetableWidget extends AppWidgetProvider {
     }
 
     public static void updateAppWidget(Context context, AppWidgetManager appWidgetManager, int appWidgetId) {
+        io.reactivex.rxjava3.core.Completable.fromAction(()->renderAppWidget(context,appWidgetManager,appWidgetId))
+            .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io()).subscribe(()->{},e->android.util.Log.w("TimetableWidget","Unable to update dated timetable",e));
+    }
+    private static void renderAppWidget(Context context, AppWidgetManager appWidgetManager, int appWidgetId) {
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_day_timetable);
 
         // Always resolve to TODAY
-        int calDay = Calendar.getInstance().get(Calendar.DAY_OF_WEEK);
+        int calDay = java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE).getDayOfWeek().getValue()%7+1;
         int today = calDay - 1; // 0..6 (Sun..Sat)
         String dayName = DAY_NAMES[today];
 
@@ -130,21 +134,15 @@ public class TodayTimetableWidget extends AppWidgetProvider {
 
         // Synchronously check class count so views has complete text before updating
         AppDatabase db = AppDatabase.getInstance(context);
-        int queryDay = today;
-        SharedPreferences sp = SettingsRepository.getSharedPreferences(context);
-        if (today == 0 || today == 6) {
-            int override = sp.getInt("working_override_" + today, -1);
-            if (override >= 0 && override <= 6) {
-                queryDay = override;
-            }
-        }
-        boolean isHoliday = sp.getBoolean("holiday_" + today, false);
-
+        java.util.List<Timetable.AllData> datedClasses;
+        try { datedClasses=com.salmanmalvasi.studentcc.planning.TimetableRepository.onDate(context,java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE)); }
+        catch(Exception e){datedClasses=java.util.Collections.emptyList();}
+        boolean isHoliday=false;
         if (isHoliday) {
             views.setTextViewText(R.id.widget_class_count, "Holiday (No Classes)");
         } else {
             try {
-                List<Timetable.AllData> classes = db.timetableDao().get(queryDay).blockingGet();
+                List<Timetable.AllData> classes = datedClasses;
                 int count = (classes != null) ? classes.size() : 0;
                 if (count == 0) {
                     views.setTextViewText(R.id.widget_class_count, "No classes scheduled");

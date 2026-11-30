@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "studentcc-statistics",
+  "main": "src/index.js",
+  "compatibility_date": "2026-07-30",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "vars": { "FIREBASE_PROJECT_ID": "studentcc-16b86" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "studentcc-statistics",
+      "database_id": "b369fc24-47f8-4f15-a4f8-f29950ac8fb1",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

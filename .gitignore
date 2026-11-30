@@ -22,6 +22,8 @@
 !docs/app-updates.md
 !docs/vit-grade-estimates.md
 !docs/release-notes-1.6.1.md
+!docs/attendance-integration-report.md
+!docs/ui-redesign-recommendations.md
 
 # Exclude environment variables and secrets
 .env

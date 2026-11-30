@@ -61,8 +61,15 @@ public class CoursesAdapter extends RecyclerView.Adapter<CoursesAdapter.ViewHold
         coursesDao
                 .getCourse(this.courseCodes.get(position))
                 .subscribeOn(Schedulers.single())
+        io.reactivex.rxjava3.core.Single.zip(
+                        coursesDao.getCourse(this.courseCodes.get(position)),
+                        io.reactivex.rxjava3.core.Single.fromCallable(() ->
+                                com.salmanmalvasi.studentcc.planning.AttendanceSimulation.load(this.applicationContext)),
+                        android.util.Pair::new)
+                .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(new SingleObserver<List<Course.AllData>>() {
+                .subscribe(new SingleObserver<android.util.Pair<List<Course.AllData>, com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay>>() {
                     @Override
                     public void onSubscribe(@io.reactivex.rxjava3.annotations.NonNull Disposable d) {
                     }
@@ -70,6 +77,8 @@ public class CoursesAdapter extends RecyclerView.Adapter<CoursesAdapter.ViewHold
                     @Override
                     public void onSuccess(@io.reactivex.rxjava3.annotations.NonNull List<Course.AllData> course) {
                         courseView.setAdapter(new CoursesItemAdapter(course));
+                    public void onSuccess(@io.reactivex.rxjava3.annotations.NonNull android.util.Pair<List<Course.AllData>, com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay> result) {
+                        courseView.setAdapter(new CoursesItemAdapter(result.first, result.second));
                     }
 
                     @Override

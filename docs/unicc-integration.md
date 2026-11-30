@@ -1,5 +1,12 @@
 # UniCC class statistics in StudentCC
 
+Viewing UniCC and StudentCC class statistics inside StudentCC requires data sharing
+to be enabled for the signed-in VTOP username with the current sharing disclosure.
+The access check runs before either cache reads or network requests and again
+before delivering a response. Turning sharing off hides averages, SD, relative
+grade predictions and the class tally immediately. Pool calculations, aggregation,
+assessment bases and the UniCC request format are unchanged.
+
 StudentCC reads aggregate class statistics from UniCC's existing public endpoint:
 
 `GET https://api-unicc.arya22.dev/api/attendance/marks?classId=<VTOP-class-number>`

@@ -425,10 +425,12 @@ public final class VTOPJsonParsers {
                         }
                     }
 
-                    if (attended >= 0 || total >= 0 || percentage >= 0) {
-                        int finalAttended = Math.max(0, attended);
-                        int finalTotal = Math.max(0, total);
-                        int finalPct = percentage >= 0 ? percentage : (finalTotal > 0 ? (int) Math.round((finalAttended * 100.0) / finalTotal) : 0);
+                    if (attended >= 0 && total >= 0 && attended <= total) {
+                        int finalAttended = attended;
+                        int finalTotal = total;
+                        int finalPct = percentage >= 0 && percentage <= 100
+                                ? percentage
+                                : (finalTotal > 0 ? (int) Math.round((finalAttended * 100.0) / finalTotal) : 0);
 
                         boolean alreadyExists = false;
                         for (Attendance existing : stagedData.attendanceSummaries) {
@@ -543,7 +545,8 @@ public final class VTOPJsonParsers {
 
                 int attended = obj.optInt("present", obj.optInt("attendedClasses", obj.optInt("attended", 0)));
                 int total = obj.optInt("total", obj.optInt("totalClasses", 0));
-                int percentage = obj.optInt("percentage", obj.optInt("attendancePercentage", total > 0 ? (attended * 100 / total) : 0));
+                if (attended < 0 || total < 0 || attended > total) continue;
+                int percentage = obj.optInt("percentage", obj.optInt("attendancePercentage", total > 0 ? (int) Math.round((attended * 100.0) / total) : 0));
 
                 Attendance att = new Attendance();
                 att.courseId = matchedCourse.id;
@@ -1184,12 +1187,20 @@ public final class VTOPJsonParsers {
 
     private static Course matchMarksCourse(JSONObject obj, String code, List<Course> courses) {
         String classNumber = optString(obj, "classNbr", "classNumber", "classId", "CLASS_ID", "class_id", "crn");
-        if (!classNumber.isEmpty()) {
-            for (Course course : courses) {
-                if (classNumber.equals(course.vtopClassId)) return course;
-            }
-        }
         String normalizedCode = code.replaceAll("[^A-Za-z0-9]", "").toUpperCase(Locale.ROOT);
+        if (!classNumber.isEmpty()) {
+            Course classMatch = null;
+            int classMatches = 0;
+            for (Course course : courses) {
+                if (classNumber.equals(course.vtopClassId)
+                        && (normalizedCode.isEmpty() || course.code == null
+                                || normalizedCode.equals(course.code.replaceAll("[^A-Za-z0-9]", "").toUpperCase(Locale.ROOT)))) {
+                    classMatch = course;
+                    classMatches++;
+                }
+            }
+            if (classMatches == 1) return classMatch;
+        }
         String type = optString(obj, "courseType", "type", "COURSE_TYPE").toLowerCase(Locale.ROOT);
         Course candidate = null;
         int candidates = 0;

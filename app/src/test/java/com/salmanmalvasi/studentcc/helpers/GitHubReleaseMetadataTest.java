@@ -98,4 +98,57 @@ public class GitHubReleaseMetadataTest {
         assertEquals(metadata, GitHubReleaseMetadata.aboutAssetUrl(source));
         assertEquals(hash, GitHubReleaseMetadata.fromRelease(source, null).getString("sha256"));
     }
+
+    @Test public void upgradesExistingProduction161ToNewerVersionCode() throws Exception {
+        JSONObject about = new JSONObject()
+                .put("versionCode", 22)
+                .put("versionName", "1.7.0")
+                .put("tagName", "v1.7.0")
+                .put("minimumSupportedVersionCode", 0);
+        JSONObject result = GitHubReleaseMetadata.fromRelease(release(), about);
+        assertTrue(GitHubReleaseMetadata.isNewer(result, 21, "1.6.1"));
+        assertFalse(GitHubReleaseMetadata.isNewer(result, 22, "1.7.0"));
+        assertFalse(GitHubReleaseMetadata.isNewer(result, 23, "1.7.1"));
+    }
+
+    @Test public void mandatoryUpdateUsesHighestPositiveMinimumBetweenReleaseMetadataAndRemoteConfig() throws Exception {
+        JSONObject about = new JSONObject()
+                .put("versionCode", 23)
+                .put("versionName", "1.7.1")
+                .put("tagName", "v1.7.1")
+                .put("minimumSupportedVersionCode", 22);
+        JSONObject result = GitHubReleaseMetadata.fromRelease(
+                release().put("tag_name", "v1.7.1").put("assets", new JSONArray()
+                        .put(asset("StudentCC.apk", APK.replace("v1.7.0", "v1.7.1")))),
+                about);
+
+        assertEquals(22, GitHubReleaseMetadata.minimumSupportedVersionCode(result));
+        assertEquals(22, GitHubReleaseMetadata.effectiveMinimumSupportedVersionCode(result, 0));
+        assertEquals(23, GitHubReleaseMetadata.effectiveMinimumSupportedVersionCode(result, 23));
+
+        // Optional when release min is 0 and remote config min is 0
+        JSONObject optionalAbout = new JSONObject(result.toString()).put("minimumSupportedVersionCode", 0);
+        assertFalse(GitHubReleaseMetadata.isMandatoryUpdate(optionalAbout, 21, "1.6.1", 0));
+
+        // Mandatory when installed versionCode is strictly below minimum
+        assertTrue(GitHubReleaseMetadata.isMandatoryUpdate(result, 21, "1.6.1", 0));
+        // Allowed once updated to >= minimumSupportedVersionCode
+        assertFalse(GitHubReleaseMetadata.isMandatoryUpdate(result, 22, "1.7.0", 0));
+        // Remote Config can make existing installs mandatory without rebuilding app
+        assertTrue(GitHubReleaseMetadata.isMandatoryUpdate(optionalAbout, 22, "1.7.0", 23));
+        assertFalse(GitHubReleaseMetadata.isMandatoryUpdate(optionalAbout, 23, "1.7.1", 23));
+    }
+
+    @Test public void mandatoryUpdateHandlesOfflineAndMisconfiguredRemoteConfigSafely() throws Exception {
+        // Offline / un-fetched release: only mandatory if Remote Config explicitly mandates above installed
+        assertFalse(GitHubReleaseMetadata.isMandatoryUpdate(null, 22, "1.7.0", 0));
+        assertFalse(GitHubReleaseMetadata.isMandatoryUpdate(null, 22, "1.7.0", 22));
+        assertTrue(GitHubReleaseMetadata.isMandatoryUpdate(null, 22, "1.7.0", 23));
+
+        // Misconfigured Remote Config ahead of latest published APK must not lock users on latest version
+        JSONObject currentRelease = GitHubReleaseMetadata.fromRelease(
+                release(),
+                new JSONObject().put("versionCode", 22).put("versionName", "1.7.0").put("tagName", "v1.7.0"));
+        assertFalse(GitHubReleaseMetadata.isMandatoryUpdate(currentRelease, 22, "1.7.0", 25));
+    }
 }

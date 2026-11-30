@@ -79,6 +79,8 @@ public class TransactionalDataActivator {
         if (stagedData == null) {
             return ActivationResult.failure("Staged data container is null");
         }
+        final String snapshotAccount=stagedData.profileAttributes.get("snapshotAccount");
+        if(context!=null&&snapshotAccount!=null&&!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(context,snapshotAccount,stagedData.semesterId))return ActivationResult.failure("Selected account or semester changed");
         final String sharingAccount = context == null ? null : SettingsRepository.getAuthorizedUsername(context);
 
         // Phase 1: Validate relational consistency before database interaction
@@ -95,6 +97,7 @@ public class TransactionalDataActivator {
         final int[] beforeCounts = new int[4]; // 0: marks, 1: detailed attendance, 2: attendance, 3: courses
         try {
             appDatabase.runInTransaction(() -> {
+                if(context!=null&&snapshotAccount!=null&&!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(context,snapshotAccount,stagedData.semesterId))throw new IllegalStateException("Selected account or semester changed");
                 CoursesDao coursesDao = appDatabase.coursesDao();
                 AttendanceDao attendanceDao = appDatabase.attendanceDao();
                 AttendanceRecordDao attendanceRecordDao = appDatabase.attendanceRecordDao();
@@ -368,6 +371,7 @@ public class TransactionalDataActivator {
                     }
                 }
 
+                if(context!=null&&snapshotAccount!=null&&!com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(context,snapshotAccount,stagedData.semesterId))throw new IllegalStateException("Selected account or semester changed");
                 // Phase 3: Synchronize profile attributes (overall attendance, attended, total)
                 if (context != null && stagedData.profileAttributes != null) {
                     SharedPreferences sp = SettingsRepository.getSharedPreferences(context);
@@ -414,6 +418,7 @@ public class TransactionalDataActivator {
                     beforeCounts[1], stagedData.attendanceRecords.size(), afterDetailedAttendance,
                     beforeCounts[3], stagedData.courses.size(), afterCourses));
 
+            if(context!=null&&snapshotAccount!=null&&!stagedData.attendanceSummaries.isEmpty())com.salmanmalvasi.studentcc.planning.AcademicRepository.completeIngestion(context,snapshotAccount,stagedData.semesterId);
             Log.i(TAG, "Transactional activation succeeded for generation: " + stagedData.syncGenerationId);
             if (context != null && (stagedData.profileAttributes.containsKey("cgpa") || stagedData.profileAttributes.containsKey("creditsEarned"))
                     && stagedData.profileAttributes.containsKey("cgpaAccount")) {
@@ -449,6 +454,7 @@ public class TransactionalDataActivator {
                 }
             }
             if (context != null) {
+                com.salmanmalvasi.studentcc.planning.TimetableReminderScheduler.request(context);
                 try {
                     com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(context);
                 } catch (Exception widgetEx) {

@@ -6,6 +6,21 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      minimum_supported_version_code:
+        description: 'Optional minimum supported Android versionCode (0 keeps update optional)'
+        required: false
+        default: ''
+        type: string
+      notification_topic:
+        description: 'FCM topic for release broadcast (default: update_notifications)'
+      test_fcm_only:
+        description: 'Verify FIREBASE_SERVICE_ACCOUNT_JSON secret and send ONLY to update_notifications_test (no release)'
+        required: false
+        default: 'update_notifications'
+        type: string
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -16,6 +31,7 @@ concurrency:
 
 jobs:
   verify:
+    if: github.event_name != 'workflow_dispatch' || !inputs.test_fcm_only
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -35,14 +51,22 @@ jobs:
         ./generate-config.sh --mock
 
     - name: Run unit tests and build debug APK
-      run: ./gradlew testDebugUnitTest assembleDebug --console=plain
+      run: |
+        python3 .github/scripts/test_send_release_fcm.py -v
+        ./gradlew testDebugUnitTest assembleDebug --console=plain
 
   release:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.test_fcm_only))
     needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      publish_release: ${{ steps.version_gate.outputs.publish_release }}
+      release_tag: ${{ steps.version_info.outputs.release_tag }}
+      version_code: ${{ steps.version_info.outputs.version_code }}
+      version_name: ${{ steps.version_info.outputs.version_name }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -56,6 +80,7 @@ jobs:
         cache: 'gradle'
 
     - name: Extract version info
+      id: version_info
       run: |
         python3 - <<'PY'
         import os, pathlib, re
@@ -64,11 +89,15 @@ jobs:
         name = re.search(r'^\s*versionName\s+"(\d+\.\d+\.\d+)"\s*$', source, re.M)
         if not code or not name:
             raise SystemExit('Set an integer versionCode and a numeric x.y.z versionName in app/build.gradle')
+        tag = f'v{name[1]}'
         with open(os.environ['GITHUB_ENV'], 'a') as output:
-            output.write(f'VERSION_CODE={code[1]}\nVERSION_NAME={name[1]}\nRELEASE_TAG=v{name[1]}\n')
+            output.write(f'VERSION_CODE={code[1]}\nVERSION_NAME={name[1]}\nRELEASE_TAG={tag}\n')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f'version_code={code[1]}\nversion_name={name[1]}\nrelease_tag={tag}\n')
         PY
 
     - name: Verify new release version
+      id: version_gate
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
@@ -103,6 +132,8 @@ jobs:
                     raise SystemExit('versionName must be newer than the latest published stable release')
         with open(os.environ['GITHUB_ENV'], 'a') as output:
             output.write('PUBLISH_RELEASE=' + str(publish).lower() + '\n')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write('publish_release=' + str(publish).lower() + '\n')
         PY
 
     - name: Create production Firebase configuration
@@ -155,17 +186,30 @@ jobs:
       run: ./gradlew assembleRelease -PstudentccStatsBaseUrl="$STUDENTCC_STATS_BASE_URL"
 
     - name: Prepare release assets
+      env:
+        INPUT_MIN_SUPPORTED_VERSION_CODE: ${{ github.event.inputs.minimum_supported_version_code }}
+        VAR_MIN_SUPPORTED_VERSION_CODE: ${{ vars.MINIMUM_SUPPORTED_VERSION_CODE }}
       run: |
         cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/StudentCC.apk
         python3 - <<'PY'
-        import hashlib, json, os, pathlib
+        import hashlib, json, os, pathlib, re
         apk = pathlib.Path('app/build/outputs/apk/release/StudentCC.apk')
         checksum = hashlib.sha256(apk.read_bytes()).hexdigest()
         tag = os.environ['RELEASE_TAG']
+        version_code = int(os.environ['VERSION_CODE'])
+        raw_min = (os.environ.get('INPUT_MIN_SUPPORTED_VERSION_CODE', '').strip()
+                   or os.environ.get('VAR_MIN_SUPPORTED_VERSION_CODE', '').strip()
+                   or '0')
+        if not re.fullmatch(r'\d+', raw_min):
+            raise SystemExit(f'Invalid minimumSupportedVersionCode: {raw_min!r}')
+        min_supported = int(raw_min)
+        if min_supported > version_code:
+            raise SystemExit(f'minimumSupportedVersionCode ({min_supported}) cannot exceed versionCode ({version_code})')
         metadata = {
-            'versionCode': int(os.environ['VERSION_CODE']),
+            'versionCode': version_code,
             'versionName': os.environ['VERSION_NAME'],
             'tagName': tag,
+            'minimumSupportedVersionCode': min_supported,
             'releaseNotes': f'StudentCC {tag} — see the GitHub release for the full release notes.',
             'downloadUrl': f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}/releases/download/{tag}/StudentCC.apk',
             'sha256': checksum,
@@ -208,3 +252,64 @@ jobs:
         import os, pathlib
         (pathlib.Path(os.environ['RUNNER_TEMP']) / 'studentcc-release.keystore').unlink(missing_ok=True)
         PY
+
+  test_fcm:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.test_fcm_only == true
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Validate FIREBASE_SERVICE_ACCOUNT_JSON and send safe test notification
+      env:
+        FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+      run: |
+        if [ -z "${FIREBASE_SERVICE_ACCOUNT_JSON:-}" ]; then
+          echo "Configure the FIREBASE_SERVICE_ACCOUNT_JSON repository secret." >&2
+          exit 1
+        fi
+        python3 .github/scripts/send_release_fcm.py \
+          --repo "$GITHUB_REPOSITORY" \
+          --test-notification \
+          --topic update_notifications_test \
+          --gradle-file app/build.gradle
+
+  notify_release:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.result == 'success' && needs.release.outputs.publish_release == 'true'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.test_fcm_only)) && needs.release.result == 'success' && needs.release.outputs.publish_release == 'true'
+    needs: [verify, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Verify published release and send FCM update notification
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+        RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
+        NOTIFY_TOPIC: ${{ github.event.inputs.notification_topic || 'update_notifications' }}
+      run: |
+        if [ -z "${FIREBASE_SERVICE_ACCOUNT_JSON:-}" ]; then
+          echo "Configure the FIREBASE_SERVICE_ACCOUNT_JSON repository secret to send FCM HTTP v1 update notifications." >&2
+          exit 1
+        fi
+        python3 .github/scripts/send_release_fcm.py \
+          --repo "$GITHUB_REPOSITORY" \
+          --tag "$RELEASE_TAG" \
+          --topic "$NOTIFY_TOPIC"
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Remove temporary signing key
+      if: always()
+      run: |
+        python3 - <<'PY'
+        import os, pathlib
+        (pathlib.Path(os.environ['RUNNER_TEMP']) / 'studentcc-release.keystore').unlink(missing_ok=True)
+        PY
+          --topic update_notifications

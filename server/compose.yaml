@@ -1,0 +1,45 @@
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      STUDENTCC_STATS_AUTH_MODE: production
+      STUDENTCC_STATS_DB: /data/statistics.sqlite3
+      STUDENTCC_STATS_PORT: 8766
+      STUDENTCC_STATS_FIREBASE_PROJECT_ID: ${STUDENTCC_STATS_FIREBASE_PROJECT_ID:?Set the Firebase project ID}
+      STUDENTCC_STATS_PARTICIPANT_SECRET: ${STUDENTCC_STATS_PARTICIPANT_SECRET:?Set a stable HMAC secret}
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-admin.json
+    volumes:
+      - statistics_data:/data
+      - ./secrets/firebase-admin.json:/run/secrets/firebase-admin.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8766/health', timeout=5)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  https:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      STUDENTCC_STATS_DOMAIN: ${STUDENTCC_STATS_DOMAIN:?Set the statistics domain}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  statistics_data:
+  caddy_data:
+  caddy_config:

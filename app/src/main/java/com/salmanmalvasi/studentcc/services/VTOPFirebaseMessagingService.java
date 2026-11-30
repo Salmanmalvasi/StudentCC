@@ -25,17 +25,10 @@ public class VTOPFirebaseMessagingService extends FirebaseMessagingService {
 
         FirebaseMessagingHelper helper = FirebaseMessagingHelper.getInstance(this);
 
-        // If message has data payload, handle it through helper (which processes types, stores in-app messages, and shows notification)
-        if (remoteMessage.getData() != null && !remoteMessage.getData().isEmpty()) {
-            Log.d(TAG, "📊 Message data payload: " + remoteMessage.getData());
+        if ((remoteMessage.getData() != null && !remoteMessage.getData().isEmpty())
+                || remoteMessage.getNotification() != null) {
+            Log.d(TAG, "📊 Message payload received");
             helper.handleIncomingMessage(remoteMessage);
-        } else if (remoteMessage.getNotification() != null) {
-            // Notification-only message
-            Log.d(TAG, "🔔 Message Notification Title: " + remoteMessage.getNotification().getTitle());
-            helper.showNotification(
-                remoteMessage.getNotification().getTitle(),
-                remoteMessage.getNotification().getBody()
-            );
         }
     }
 

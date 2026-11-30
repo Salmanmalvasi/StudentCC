@@ -221,8 +221,8 @@ public class VTOPHelper {
                                 }
                             })
                             .setPositiveButton(R.string.select, (dialogInterface, i) -> {
+                                sharedPreferences.edit().putString("semester", semesters[checkedItem[0]]).commit();
                                 vtopService.setSemester(semesters[checkedItem[0]]);
-                                sharedPreferences.edit().putString("semester", semesters[checkedItem[0]]).apply();
                             })
                             .setTitle(R.string.select_semester)
                             .create();

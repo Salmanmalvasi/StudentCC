@@ -29,7 +29,10 @@ public interface CoursesDao {
             "FROM slots JOIN courses ON courses.id = slots.course_id " +
             "LEFT JOIN attendance ON attendance.course_id = courses.id " +
             "WHERE slots.id = :slotId")
-    Single<Course.AllData> getCourse(int slotId);
+    Single<Course.AllData> getCourseBySlotId(int slotId);
+
+    @Query("SELECT * FROM courses WHERE id = :courseId LIMIT 1")
+    Single<Course> getCourseById(int courseId);
 
     @Query("SELECT courses.id AS courseId, title AS courseTitle, type AS courseType, faculty, slot, venue, attended AS attendanceAttended, total AS attendanceTotal, percentage AS attendancePercentage " +
             "FROM courses LEFT JOIN slots ON slots.course_id = courses.id LEFT JOIN attendance ON attendance.course_id = courses.id WHERE code = :courseCode")

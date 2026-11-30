@@ -59,6 +59,12 @@ public final class StudentCCSharingManager {
         }
         return instance;
     }
+
+    public static void resetInstance() {
+        synchronized (StudentCCSharingManager.class) {
+            instance = null;
+        }
+    }
     private StudentCCSharingManager(Context context) {
         this.context = context; repository = StudentCCStatisticsRepository.getInstance(context);
         preferences = context.getSharedPreferences("studentcc_sharing_outbox_v1", Context.MODE_PRIVATE);
@@ -90,6 +96,18 @@ public final class StudentCCSharingManager {
     }
     public SharingState getState() {
         return stateFor(active());
+    }
+
+    /** The authenticated username owns access; rotating session/bearer tokens do not. */
+    public String statisticsAccessAccount() {
+        AccountScope scope = active();
+        SharingState state = stateFor(scope);
+        return ClassStatisticsAccess.isEnabled(SettingsRepository.isSignedIn(context), scope.owner,
+                state.enabled, state.removalPending, state.academicConsentPending) ? scope.key : "";
+    }
+
+    public boolean canViewClassStatistics() {
+        return !statisticsAccessAccount().isEmpty();
     }
 
     /** Lets the sign-in form show an account's saved choice without changing the active account. */

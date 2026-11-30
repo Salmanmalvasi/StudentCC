@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="official_od_title">OD details</string>
+    <string name="official_od_label">OD Classes</string>
+    <string name="official_od_count">%1$d/40</string>
+    <string name="official_od_unknown">--/40</string>
+    <string name="official_od_syncing">Syncing OD count and approval details…</string>
+    <string name="official_od_source">VTOP reported count</string>
+    <string name="official_od_explanation">VTOP excludes sectional holidays and placement activities from this count. The count is independent of faculty attendance posting.</string>
+    <string name="official_od_details_note">All approval entries below are shown as listed by VTOP. Their number and duration are not used to calculate the /40 total.</string>
+    <string name="official_od_unavailable">OD details load automatically during sign-in and sync. Waiting for VTOP data.</string>
+    <string name="official_od_refresh_failed">Could not refresh OD details. Your last VTOP result is kept; try syncing again.</string>
+    <string name="official_od_empty">No OD approval entries are listed by VTOP for this semester.</string>
+    <string name="official_od_updated">Last synced %1$s</string>
+    <string name="official_od_refresh">Refresh</string>
+    <string name="official_od_close">Close</string>
+    <string name="official_od_date">Date · %1$s</string>
+    <string name="official_od_time">Time · %1$s</string>
+    <string name="official_od_type_basis">%1$s · %2$s</string>
+    <string name="official_od_remarks">Remarks · %1$s</string>
+</resources>

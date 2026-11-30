@@ -1,0 +1,22 @@
+<resources>
+    <string name="plan_absence">Plan absence</string>
+    <string name="planner_loading">Loading academic data…</string>
+    <string name="planner_all_courses">All courses · Change</string>
+    <string name="planner_dates">Dates</string>
+    <string name="planner_classes">Classes</string>
+    <string name="planner_choose_dates">Choose dates</string>
+    <string name="planner_targets">Selected targets</string>
+    <string name="planner_teaching_end">Teaching-end date and assumptions</string>
+    <string name="planner_od">VTOP OD approvals and allowance</string>
+    <string name="planner_sessions">Scheduled sessions</string>
+    <string name="planner_save">Save plan</string>
+    <string name="planner_local_notice">Plans are local scenarios. Official attendance is unchanged. Saving does not create reminders.</string>
+    <string name="planner_new">Start a new plan</string>
+    <string name="planner_saved">Saved plans</string>
+    <string name="nav_today">Today</string>
+    <string name="nav_academics">Academics</string>
+    <string name="nav_calendar">Calendar</string>
+    <string name="academic_attendance">Attendance</string>
+    <string name="academic_marks">Marks</string>
+    <string name="academic_progress">Progress</string>
+</resources>
