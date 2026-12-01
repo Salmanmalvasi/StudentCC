@@ -161,6 +161,7 @@ public class NativeSyncBridge {
 
             SyncContext context = new SyncContext(networkClient.getOkHttpClient(), semesterId, null);
             context.setSessionTokens(csrfToken, authorizedId, cookieHeader);
+            if(this.context != null && !com.salmanmalvasi.studentcc.planning.AcademicRepository.isCurrent(this.context, authorizedId, semesterId))return BridgeResult.failure("Selected account or semester changed",0);
 
             // In Quick Sync mode, preload existing database courses and slots into cached collections
             // Keep stagedData.courses strictly for fresh network records
@@ -168,11 +169,21 @@ public class NativeSyncBridge {
                 try {
                     List<Course> existingCourses = appDatabase.coursesDao().getAllCourses().blockingGet();
                     List<Slot> existingSlots = appDatabase.coursesDao().getAllSlots().blockingGet();
-                    if (existingCourses != null && !existingCourses.isEmpty()) {
-                        context.getStagedData().cachedCourses.addAll(existingCourses);
+                    boolean matchesSemester = existingCourses != null && !existingCourses.isEmpty();
+                    if (matchesSemester) {
+                        for (Course c : existingCourses) {
+                            if (c.semesterId == null || c.semesterId.trim().isEmpty()
+                                    || !semesterId.trim().equalsIgnoreCase(c.semesterId.trim())) {
+                                matchesSemester = false;
+                                break;
+                            }
+                        }
                     }
-                    if (existingSlots != null && !existingSlots.isEmpty()) {
-                        context.getStagedData().cachedSlots.addAll(existingSlots);
+                    if (matchesSemester) {
+                        context.getStagedData().cachedCourses.addAll(existingCourses);
+                        if (existingSlots != null && !existingSlots.isEmpty()) {
+                            context.getStagedData().cachedSlots.addAll(existingSlots);
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -239,6 +250,7 @@ public class NativeSyncBridge {
                 progressListener.onProgress(tasks.size(), tasks.size(), "Saving to database...");
             }
 
+            stagedData.profileAttributes.put("snapshotAccount", authorizedId);
             TransactionalDataActivator activator = new TransactionalDataActivator(appDatabase, this.context);
             TransactionalDataActivator.ActivationResult activationResult = activator.activate(stagedData, quickSyncOnly);
 
@@ -246,6 +258,16 @@ public class NativeSyncBridge {
             if (!activationResult.success) {
                 Log.e(TAG, "Transactional activation rolled back: " + activationResult.errorMessage);
                 return BridgeResult.failure("Database transaction failed: " + activationResult.errorMessage, totalDuration);
+            }
+
+            if (this.context != null) {
+                try {
+                    appDatabase.attendanceRecordDao().deleteLegacyOdEstimates().blockingAwait();
+                    com.salmanmalvasi.studentcc.helpers.OfficialOdRepository.getInstance(this.context).refresh().blockingGet();
+                } catch (Exception unavailable) {
+                    // OD requires the portal session. A missing/expired session preserves the saved official result.
+                }
+                totalDuration = System.currentTimeMillis() - startTime;
             }
 
             boolean isPartial = stagedData.marks.isEmpty() || stagedData.attendanceRecords.isEmpty() || stagedData.courses.isEmpty();

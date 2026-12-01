@@ -413,6 +413,52 @@ public class FastScraper {
 
         try {
             Document doc = Jsoup.parse(html);
+            List<com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.DetailedAttendanceLink> detailLinks =
+                    com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.parseDetailedAttendanceLinks(html);
+            if (!detailLinks.isEmpty() || doc.getElementById("AttendanceDetailDataTable") != null) {
+                List<com.salmanmalvasi.studentcc.models.Course> courses = new java.util.ArrayList<>();
+                for (com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.DetailedAttendanceLink link : detailLinks) {
+                    com.salmanmalvasi.studentcc.models.Course course = new com.salmanmalvasi.studentcc.models.Course();
+                    course.id = courses.size() + 1;
+                    course.code = link.courseCode;
+                    course.title = link.courseTitle;
+                    course.type = link.courseType;
+                    courses.add(course);
+                }
+                com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.AttendanceSummaryResult parsed =
+                        com.salmanmalvasi.studentcc.sync.VTOPHtmlParsers.parseAttendanceSummary(
+                                html, courses, java.util.Collections.emptyList());
+                if (!parsed.attendances.isEmpty()) {
+                    for (com.salmanmalvasi.studentcc.models.Attendance attendance : parsed.attendances) {
+                        com.salmanmalvasi.studentcc.models.Course course = courses.get(attendance.courseId - 1);
+                        boolean labCourse = com.salmanmalvasi.studentcc.planning.AcademicSnapshot.isLab(course.type, "");
+                        SemesterSummary.SubjectStat subject = null;
+                        for (SemesterSummary.SubjectStat existing : summary.subjects) {
+                            boolean existingLab = com.salmanmalvasi.studentcc.planning.AcademicSnapshot.isLab(existing.courseType, "");
+                            if (course.code.equalsIgnoreCase(existing.courseCode) && labCourse == existingLab) {
+                                subject = existing;
+                                break;
+                            }
+                        }
+                        if (subject == null) {
+                            subject = new SemesterSummary.SubjectStat();
+                            subject.courseCode = course.code;
+                            subject.courseTitle = course.title;
+                            subject.courseType = course.type;
+                            summary.subjects.add(subject);
+                        }
+                        subject.attended = attendance.attended;
+                        subject.total = attendance.total;
+                        subject.attendancePercentage = attendance.total == 0 ? 0f
+                                : (float) Math.round(attendance.attended * 10000.0 / attendance.total) / 100.0f;
+                    }
+                    summary.attendedClasses = parsed.attendedClasses;
+                    summary.totalClasses = parsed.totalClasses;
+                    summary.attendancePercentage = parsed.overallAttendance;
+                    summary.courseCount = summary.subjects.size();
+                    return;
+                }
+            }
             Element table = doc.getElementById("studentDetailsList");
             if (table == null) {
                 Element div = doc.getElementById("getStudentDetails");

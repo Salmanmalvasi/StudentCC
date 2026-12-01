@@ -25,7 +25,13 @@ gradle.taskGraph.whenReady { graph ->
 }
 
 android {
+    buildFeatures { buildConfig true }
     compileSdk 34
+    compileOptions {
+        coreLibraryDesugaringEnabled true
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
 
     defaultConfig {
         applicationId "tk.therealsuji.vtopchennai"
@@ -34,10 +40,11 @@ android {
                 arguments += ["room.schemaLocation": "$projectDir/schemas".toString()]
             }
         }
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         minSdkVersion 24
         targetSdkVersion 34
-        versionCode 21
-        versionName "1.6.1"
+        versionCode 22
+        versionName "1.7.0"
 
         // Use the hosted pool by default; retain an override for alternate deployments.
         buildConfigField "String", "STUDENTCC_STATS_BASE_URL", groovy.json.JsonOutput.toJson(
@@ -121,7 +128,17 @@ android {
     namespace 'com.salmanmalvasi.studentcc'
 }
 
+androidComponents {
+    onVariants(selector().withBuildType('release')) { variant ->
+        // Keep local faculty data out of distributed APKs even when it exists in the checkout.
+        variant.androidResources.ignoreAssetsPatterns.add('fac_det.txt')
+    }
+}
+
 dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-savedstate:2.6.2'
+    implementation 'androidx.lifecycle:lifecycle-livedata:2.6.2'
     implementation fileTree(dir: "libs", include: ["*.jar"])
 
     implementation 'androidx.appcompat:appcompat:1.6.1'
@@ -149,7 +166,7 @@ dependencies {
     implementation 'com.google.android.gms:play-services-mlkit-text-recognition:19.0.0'
 
     implementation 'com.google.code.gson:gson:2.10.1'
-    
+
     // JSoup for HTML parsing (for direct HTTP attendance fetching)
     implementation 'org.jsoup:jsoup:1.15.4'
 
@@ -172,6 +189,10 @@ dependencies {
     implementation 'com.google.firebase:firebase-config'
 
     // Unit test dependencies
+    androidTestImplementation 'androidx.test:runner:1.5.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+    androidTestImplementation 'androidx.test:core:1.5.0'
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'com.squareup.okhttp3:mockwebserver:3.14.9'
     testImplementation 'org.json:json:20231013'

@@ -53,12 +53,51 @@ public final class GitHubReleaseMetadata {
         result.put("tagName", tag);
         result.put("versionName", result.optString("versionName", tag.replaceFirst("^[vV]", "")));
         result.put("downloadUrl", apk.getString("browser_download_url"));
+        int minSupported = minimumSupportedVersionCode(result);
+        result.put("minimumSupportedVersionCode", minSupported);
         String notes = release.optString("body").trim();
         if (!notes.isEmpty()) result.put("releaseNotes", notes);
         else if (!result.has("releaseNotes")) result.put("releaseNotes", "StudentCC " + tag);
         String digest = apk.optString("digest");
         if (digest.matches("sha256:[a-fA-F0-9]{64}")) result.put("sha256", digest.substring(7));
         return result;
+    }
+
+    public static int minimumSupportedVersionCode(JSONObject about) {
+        if (about == null) return 0;
+        long raw = about.optLong("minimumSupportedVersionCode", 0L);
+        if (raw <= 0L) return 0;
+        return raw > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) raw;
+    }
+
+    public static int effectiveMinimumSupportedVersionCode(JSONObject about, long remoteConfigMinVersionCode) {
+        int aboutMin = minimumSupportedVersionCode(about);
+        int remoteMin = remoteConfigMinVersionCode <= 0L
+                ? 0
+                : (remoteConfigMinVersionCode > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) remoteConfigMinVersionCode);
+        return Math.max(aboutMin, remoteMin);
+    }
+
+    public static boolean isMandatoryUpdate(
+            JSONObject about,
+            int installedCode,
+            String installedVersion,
+            long remoteConfigMinVersionCode) {
+        if (installedCode <= 0) return false;
+        int minSupported = effectiveMinimumSupportedVersionCode(about, remoteConfigMinVersionCode);
+        if (minSupported <= 0 || installedCode >= minSupported) return false;
+
+        if (about != null && isTrustedApkUrl(about.optString("downloadUrl"))) {
+            int remoteCode = about.optInt("versionCode", 0);
+            if (remoteCode > 0 && remoteCode < minSupported && remoteCode <= installedCode) {
+                // Avoid locking out users when remote config is ahead of the published release.
+                return false;
+            }
+            return isNewer(about, installedCode, installedVersion);
+        }
+
+        // Only enforce without a fetched release URL if Remote Config itself requires a higher version.
+        return remoteConfigMinVersionCode > installedCode;
     }
 
     public static boolean isNewer(JSONObject about, int installedCode, String installedVersion) {

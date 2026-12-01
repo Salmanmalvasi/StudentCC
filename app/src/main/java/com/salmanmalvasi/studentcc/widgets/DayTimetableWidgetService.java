@@ -44,37 +44,10 @@ public class DayTimetableWidgetService extends RemoteViewsService {
         public void onDataSetChanged() {
             classes.clear();
 
-            SharedPreferences sp = SettingsRepository.getSharedPreferences(context);
-
-            // Always dynamically resolve to today's day
-            int calDay = Calendar.getInstance().get(Calendar.DAY_OF_WEEK);
-            int targetDay = calDay - 1; // 0..6 (Sun..Sat)
-            this.currentResolvedDay = targetDay;
-
-            // Check weekend working override
-            int queryDay = targetDay;
-            if (targetDay == 0 || targetDay == 6) {
-                int override = sp.getInt("working_override_" + targetDay, -1);
-                if (override >= 0 && override <= 6) {
-                    queryDay = override;
-                }
-            }
-
-            // Check holiday
-            boolean isHoliday = sp.getBoolean("holiday_" + targetDay, false);
-            if (isHoliday) {
-                return;
-            }
-
-            try {
-                AppDatabase db = AppDatabase.getInstance(context);
-                List<Timetable.AllData> result = db.timetableDao().get(queryDay).blockingGet();
-                if (result != null) {
-                    classes.addAll(result);
-                }
-            } catch (Exception e) {
-                android.util.Log.w("DayTimetableWidget", "Failed to query timetable for day " + queryDay, e);
-            }
+            java.time.LocalDate today=java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE);
+            this.currentResolvedDay=today.getDayOfWeek().getValue()%7;
+            try { classes.addAll(com.salmanmalvasi.studentcc.planning.TimetableRepository.onDate(context,today)); }
+            catch(Exception e){android.util.Log.w("DayTimetableWidget","Dated timetable unavailable",e);}
         }
 
         @Override

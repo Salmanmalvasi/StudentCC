@@ -24,6 +24,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.chip.Chip;
@@ -33,11 +34,14 @@ import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.google.android.material.textfield.TextInputEditText;
 
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Calendar;
-import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,26 +49,39 @@ import java.util.Map;
 import com.salmanmalvasi.studentcc.R;
 import com.salmanmalvasi.studentcc.helpers.AppDatabase;
 import com.salmanmalvasi.studentcc.helpers.SettingsRepository;
-import com.salmanmalvasi.studentcc.interfaces.AttendanceDao;
-import com.salmanmalvasi.studentcc.interfaces.CoursesDao;
-import com.salmanmalvasi.studentcc.interfaces.TimetableDao;
-import com.salmanmalvasi.studentcc.models.Attendance;
+import com.salmanmalvasi.studentcc.helpers.SkipAdvisorEngine;
 import com.salmanmalvasi.studentcc.models.AttendanceRecord;
-import com.salmanmalvasi.studentcc.models.Course;
-import com.salmanmalvasi.studentcc.models.Timetable;
+import com.salmanmalvasi.studentcc.planning.AcademicRepository;
+import com.salmanmalvasi.studentcc.planning.AcademicSnapshot;
+import com.salmanmalvasi.studentcc.planning.AttendanceEngine;
+import com.salmanmalvasi.studentcc.planning.AttendancePolicy;
+import com.salmanmalvasi.studentcc.planning.AttendanceSimulation;
+import com.salmanmalvasi.studentcc.planning.PlanRepository;
+import com.salmanmalvasi.studentcc.planning.ScheduleOverrideRepository;
+import com.salmanmalvasi.studentcc.planning.ScheduleRepository;
 
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers;
-import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 
 public class AttendanceCalculatorFragment extends Fragment {
 
+    private static final DateTimeFormatter DISPLAY_DATE_FMT =
+            DateTimeFormatter.ofPattern("dd-MM-yyyy", Locale.ENGLISH);
+    private static final DateTimeFormatter LID_DATE_FMT =
+            DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.ENGLISH);
+
     private TextInputEditText inputStart;
     private TextInputEditText inputEnd;
     private ViewGroup coursePreview;
     private MaterialButton buttonApply;
+    private MaterialButton btnClearLeaveSim;
+    private androidx.core.widget.NestedScrollView scrollView;
+    private View cardActiveSimulation;
+    private TextView textActiveSimBadge;
+    private TextView textActiveSimSummary;
+    private AttendanceSimulation.Overlay latestSimOverlay = AttendanceSimulation.empty();
 
     private TextView textOverallPct;
     private TextView textCurrentStats;
@@ -75,8 +92,8 @@ public class AttendanceCalculatorFragment extends Fragment {
     private View layoutLidBanner;
     private TextView textLidBanner;
     private TextView textDateRangeLidNote;
-    private Long lidDateUtc = null;
-    private Long fatLabStartDateUtc = null;
+    private LocalDate lidDate = null;
+    private LocalDate fatLabStartDate = null;
     private String lidDateFormatted = null;
 
     // Semester-End Forecast views
@@ -102,11 +119,14 @@ public class AttendanceCalculatorFragment extends Fragment {
     private TextView textSingleSkipRecoverWarning;
     private TextView textTargetSimPointOfNoReturn;
 
-    // Calendar & Course metadata
+    // Schedule & component state (keyed by componentKey, never ambiguous courseCode or slotId)
+    private AcademicSnapshot latestSnapshot;
+    private ScheduleRepository latestSchedule;
     private final Map<String, Integer> remainingClassesMap = new HashMap<>();
+    private final Map<String, Boolean> isLabCourseMap = new HashMap<>();
+    private final Map<String, Integer> activeSimulatedAbsences = new HashMap<>();
     private int totalClassesRemainingOverall = 0;
     private boolean isFatLabWeekActive = false;
-    private final Map<String, Boolean> isLabCourseMap = new HashMap<>();
 
     // Quick 1-Class Skip simulator
     private Spinner spinnerSingleSkipCourse;
@@ -132,8 +152,11 @@ public class AttendanceCalculatorFragment extends Fragment {
     private TextView textSimHeadline;
     private TextView textSimResult;
 
-    private Long startDateUtc = null;
-    private Long endDateUtc = null;
+    private LocalDate startDate = null;
+    private LocalDate endDate = null;
+
+    private final List<ScheduleRepository.Session> lastPlannedSessions = new ArrayList<>();
+    private final List<SlotPreview> lastSlotPreview = new ArrayList<>();
 
     private final CompositeDisposable disposables = new CompositeDisposable();
 
@@ -147,16 +170,20 @@ public class AttendanceCalculatorFragment extends Fragment {
     };
 
     private static class CourseItem {
+        final String key;
         final String displayName;
         final String code;
         final int attended;
         final int total;
+        final boolean isLab;
 
-        CourseItem(String displayName, String code, int attended, int total) {
+        CourseItem(String key, String displayName, String code, int attended, int total, boolean isLab) {
+            this.key = key;
             this.displayName = displayName;
             this.code = code;
             this.attended = attended;
             this.total = total;
+            this.isLab = isLab;
         }
 
         @NonNull
@@ -174,6 +201,51 @@ public class AttendanceCalculatorFragment extends Fragment {
     public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container,
             @Nullable Bundle savedInstanceState) {
         View view = inflater.inflate(R.layout.fragment_attendance_calculator, container, false);
+
+        View appBar = view.findViewById(R.id.app_bar);
+        com.google.android.material.appbar.MaterialToolbar toolbar = view.findViewById(R.id.toolbar);
+        scrollView = view.findViewById(R.id.scroll_attendance_calculator);
+        View contentContainer = view.findViewById(R.id.container_calculator_content);
+        if (toolbar != null) {
+            toolbar.setNavigationOnClickListener(v -> {
+                if (getActivity() != null) {
+                    getActivity().onBackPressed();
+                }
+            });
+        }
+        if (contentContainer != null) {
+            final int padStart = contentContainer.getPaddingStart();
+            final int padTop = contentContainer.getPaddingTop();
+            final int padEnd = contentContainer.getPaddingEnd();
+            final int padBottom = contentContainer.getPaddingBottom();
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(view, (v, windowInsets) -> {
+                androidx.core.graphics.Insets insets = windowInsets.getInsets(
+                        androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                                | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+                if (appBar != null) {
+                    appBar.setPadding(insets.left, insets.top, insets.right, 0);
+                }
+                contentContainer.setPaddingRelative(
+                        padStart + insets.left,
+                        padTop,
+                        padEnd + insets.right,
+                        padBottom + insets.bottom);
+                return windowInsets;
+            });
+            androidx.core.view.ViewCompat.requestApplyInsets(view);
+        }
+
+        cardActiveSimulation = view.findViewById(R.id.card_active_simulation);
+        textActiveSimBadge = view.findViewById(R.id.text_active_sim_badge);
+        textActiveSimSummary = view.findViewById(R.id.text_active_sim_summary);
+        MaterialButton btnViewSimulatedClasses = view.findViewById(R.id.btn_view_simulated_classes);
+        MaterialButton btnClearSimulation = view.findViewById(R.id.btn_clear_simulation);
+        if (btnViewSimulatedClasses != null) {
+            btnViewSimulatedClasses.setOnClickListener(v -> showSimulatedAttendanceOnHome());
+        }
+        if (btnClearSimulation != null) {
+            btnClearSimulation.setOnClickListener(v -> clearSimulation());
+        }
 
         // Heatmap views
         attendanceHeatmapView = view.findViewById(R.id.attendance_heatmap_view);
@@ -230,6 +302,8 @@ public class AttendanceCalculatorFragment extends Fragment {
                     btnToggleCourseForecasts.setText("Hide course-wise max attendance ▲");
                 }
             });
+            btnToggleCourseForecasts.setOnClickListener(v ->
+                    setCourseForecastsExpanded(containerCourseForecasts.getVisibility() != View.VISIBLE));
         }
 
         // Quick 1-Class Skip views
@@ -279,6 +353,7 @@ public class AttendanceCalculatorFragment extends Fragment {
         inputEnd = view.findViewById(R.id.input_end_date);
         coursePreview = view.findViewById(R.id.layout_course_preview);
         buttonApply = view.findViewById(R.id.button_apply);
+        btnClearLeaveSim = view.findViewById(R.id.button_clear_leave_sim);
         MaterialButton buttonCalculate = view.findViewById(R.id.button_calculate);
 
         inputStart.setOnClickListener(v -> showDatePicker(inputStart));
@@ -287,11 +362,13 @@ public class AttendanceCalculatorFragment extends Fragment {
         setupOverviewAndCourses();
         setupSingleSkipSimulator();
         setupTargetListeners();
-        loadLidDate();
         loadSemesterEndForecast();
 
         buttonCalculate.setOnClickListener(v -> calculateDateRangeImpact());
         buttonApply.setOnClickListener(v -> applyChanges());
+        if (btnClearLeaveSim != null) {
+            btnClearLeaveSim.setOnClickListener(v -> clearSimulation());
+        }
 
         getParentFragmentManager().setFragmentResultListener("dataUpdated", getViewLifecycleOwner(), (requestKey, result) -> {
             if (isAdded()) {
@@ -331,143 +408,113 @@ public class AttendanceCalculatorFragment extends Fragment {
         setupOverviewAndCourses();
         loadAttendanceHeatmapData();
         loadSemesterEndForecast();
-        loadLidDate();
     }
 
     private void setupOverviewAndCourses() {
-        SharedPreferences sp = SettingsRepository.getSharedPreferences(requireContext());
+        Context context = requireContext();
+        Context appContext = context.getApplicationContext();
+        SharedPreferences sp = SettingsRepository.getSharedPreferences(context);
         int totalOverall = sp.getInt("totalClasses", 0);
         int attendedOverall = sp.getInt("attendedClasses", 0);
-        float pctOverall = totalOverall > 0 ? ((float) attendedOverall / totalOverall) * 100f : 0f;
-
-        if (textOverallPct != null)
-            textOverallPct.setText(String.format(Locale.ENGLISH, "%.2f%%", pctOverall));
-        if (textCurrentStats != null)
-            textCurrentStats.setText(
-                    String.format(Locale.ENGLISH, "%d attended • %d conducted", attendedOverall, totalOverall));
-        if (progressAttendanceBar != null)
-            progressAttendanceBar.setProgress((int) Math.min(100, Math.max(0, pctOverall)));
-
-        if (textAttendanceStatusPill != null) {
-            if (pctOverall >= 75f) {
-                textAttendanceStatusPill.setText("SAFE (≥ 75%)");
-                textAttendanceStatusPill.setTextColor(0xFF10B981);
-            } else {
-                textAttendanceStatusPill.setText("SHORT (< 75%)");
-                textAttendanceStatusPill.setTextColor(0xFFF59E0B);
-            }
-        }
 
         if (courseSpinnerAdapter == null) {
             courseItemList.clear();
-            courseItemList.add(new CourseItem("Overall (All Courses)", "ALL", attendedOverall, totalOverall));
-            courseSpinnerAdapter = new ArrayAdapter<>(requireContext(), android.R.layout.simple_spinner_dropdown_item,
+            courseItemList.add(new CourseItem("ALL", "Overall (All Courses)", "ALL", attendedOverall, totalOverall, false));
+            courseSpinnerAdapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item,
                     courseItemList);
             spinnerCourses.setAdapter(courseSpinnerAdapter);
         }
 
         if (singleSkipCourseAdapter == null && spinnerSingleSkipCourse != null) {
-            singleSkipCourseAdapter = new ArrayAdapter<>(requireContext(), android.R.layout.simple_spinner_dropdown_item,
+            singleSkipCourseAdapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item,
                     courseItemList);
             spinnerSingleSkipCourse.setAdapter(singleSkipCourseAdapter);
         }
 
-        // Query course attendance from SQLite to populate individual course selections and compute true overall sum
-        AppDatabase db = AppDatabase.getInstance(requireContext());
         disposables.add(
-                Single.zip(db.attendanceDao().getAll(), db.coursesDao().getAllCourses(), (attList, courses) -> {
-                    Map<Integer, Course> courseMap = new HashMap<>();
-                    for (Course c : courses) {
-                        if (c != null) {
-                            courseMap.put(c.id, c);
-                        }
-                    }
-                    List<CourseItem> items = new ArrayList<>();
-                    int dbAttended = 0;
-                    int dbTotal = 0;
-                    for (Attendance a : attList) {
-                        if (a != null && a.total != null && a.total > 0) {
-                            int att = a.attended != null ? a.attended : 0;
-                            int tot = a.total;
-                            dbAttended += att;
-                            dbTotal += tot;
-
-                            Course c = courseMap.get(a.courseId);
-                            String courseName = (c != null && c.title != null && !c.title.isEmpty())
-                                    ? c.title
-                                    : (c != null && c.code != null ? c.code : "Course " + a.courseId);
-                            String courseCode = (c != null && c.code != null && !c.code.isEmpty())
-                                    ? c.code
-                                    : courseName;
-                            int pct = a.percentage != null ? a.percentage : Math.round((att * 100f) / tot);
-                            String label = courseName + " (" + pct + "%)";
-                            items.add(new CourseItem(label, courseCode, att, tot));
-                        }
-                    }
-                    return new Object[] { items, dbAttended, dbTotal };
+                Single.fromCallable(() -> {
+                    AcademicSnapshot snapshot = new AcademicRepository(appContext).read();
+                    AcademicRepository.Scope scope = new AcademicRepository.Scope(snapshot.account, snapshot.semester);
+                    ScheduleRepository.Overrides overrides = new ScheduleOverrideRepository(appContext).read(scope);
+                    ScheduleRepository schedule = new ScheduleRepository(snapshot, overrides);
+                    AttendanceSimulation.Overlay simOverlay = AttendanceSimulation.evaluate(
+                            snapshot, schedule, new PlanRepository(appContext).read(scope));
+                    return new Object[] { snapshot, schedule, simOverlay };
                 })
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(result -> {
-                            @SuppressWarnings("unchecked")
-                            List<CourseItem> items = (List<CourseItem>) ((Object[]) result)[0];
-                            int dbAttended = (Integer) ((Object[]) result)[1];
-                            int dbTotal = (Integer) ((Object[]) result)[2];
+                            AcademicSnapshot snapshot = (AcademicSnapshot) result[0];
+                            ScheduleRepository schedule = (ScheduleRepository) result[1];
+                            AttendanceSimulation.Overlay simOverlay = (AttendanceSimulation.Overlay) result[2];
+                            latestSnapshot = snapshot;
+                            latestSchedule = schedule;
+                            latestSimOverlay = simOverlay;
+
+                            activeSimulatedAbsences.clear();
+                            activeSimulatedAbsences.putAll(simOverlay.missedByComponent);
+                            updateActiveSimulationCard(simOverlay);
+
+                            List<CourseItem> items = new ArrayList<>();
+                            int dbAttended = 0;
+                            int dbTotal = 0;
+                            for (AcademicSnapshot.Component c : snapshot.components.values()) {
+                                if (!c.attendanceRequired || !c.known()) continue;
+                                int att = c.attended;
+                                int tot = c.total;
+                                dbAttended += att;
+                                dbTotal += tot;
+
+                                int pct = (int) Math.round(AttendanceEngine.percentage(att, tot));
+                                int simMissed = simOverlay.missedForComponent(c.key);
+                                String title = c.label();
+                                String code = c.code.isEmpty() ? title : (c.lab ? c.code + " (Lab)" : c.code);
+                                items.add(new CourseItem(c.key, title + " (" + pct + "%)", code, att, tot, c.lab));
+                                String displayLabel;
+                                if (simMissed > 0) {
+                                    int simPct = (int) Math.round(AttendanceEngine.percentage(att, (long) tot + simMissed));
+                                    displayLabel = title + " (" + pct + "% → " + simPct + "% sim)";
+                                } else {
+                                    displayLabel = title + " (" + pct + "%)";
+                                }
+                                items.add(new CourseItem(c.key, displayLabel, code, att, tot, c.lab));
+                            }
 
                             int finalAttended = dbTotal > 0 ? dbAttended : attendedOverall;
                             int finalTotal = dbTotal > 0 ? dbTotal : totalOverall;
-                            float finalPct = finalTotal > 0 ? ((float) finalAttended / finalTotal) * 100f : 0f;
 
-                            if (textOverallPct != null)
-                                textOverallPct.setText(String.format(Locale.ENGLISH, "%.2f%%", finalPct));
-                            if (textCurrentStats != null)
-                                textCurrentStats.setText(
-                                        String.format(Locale.ENGLISH, "%d attended • %d conducted", finalAttended, finalTotal));
-                            if (progressAttendanceBar != null)
-                                progressAttendanceBar.setProgress((int) Math.min(100, Math.max(0, finalPct)));
+                            String prevSelectedKey = (spinnerCourses != null && spinnerCourses.getSelectedItem() instanceof CourseItem)
+                                    ? ((CourseItem) spinnerCourses.getSelectedItem()).key
+                                    : null;
+                            String prevSingleSkipKey = (spinnerSingleSkipCourse != null && spinnerSingleSkipCourse.getSelectedItem() instanceof CourseItem)
+                                    ? ((CourseItem) spinnerSingleSkipCourse.getSelectedItem()).key
+                                    : null;
 
-                            if (textAttendanceStatusPill != null) {
-                                if (finalPct >= 75f) {
-                                    textAttendanceStatusPill.setText("SAFE (≥ 75%)");
-                                    textAttendanceStatusPill.setTextColor(0xFF10B981);
-                                } else {
-                                    textAttendanceStatusPill.setText("SHORT (< 75%)");
-                                    textAttendanceStatusPill.setTextColor(0xFFF59E0B);
-                                }
-                            }
-
-                            // Keep previous selections if possible
-                            String prevSelectedCourse = null;
-                            if (spinnerCourses != null && spinnerCourses.getSelectedItem() instanceof CourseItem) {
-                                prevSelectedCourse = ((CourseItem) spinnerCourses.getSelectedItem()).code;
-                            }
-                            String prevSingleSkipCourse = null;
-                            if (spinnerSingleSkipCourse != null && spinnerSingleSkipCourse.getSelectedItem() instanceof CourseItem) {
-                                prevSingleSkipCourse = ((CourseItem) spinnerSingleSkipCourse.getSelectedItem()).code;
-                            }
+                            String overallLabel = simOverlay.isActive() && finalTotal > 0
+                                    ? String.format(Locale.ENGLISH, "Overall (%.1f%% → %.1f%% sim)",
+                                            AttendanceEngine.percentage(finalAttended, finalTotal),
+                                            AttendanceEngine.percentage(finalAttended, (long) finalTotal + simOverlay.totalMissed))
+                                    : "Overall (All Courses)";
 
                             courseItemList.clear();
-                            courseItemList.add(new CourseItem("Overall (All Courses)", "ALL", finalAttended, finalTotal));
+                            courseItemList.add(new CourseItem("ALL", "Overall (All Courses)", "ALL", finalAttended, finalTotal, false));
+                            courseItemList.add(new CourseItem("ALL", overallLabel, "ALL", finalAttended, finalTotal, false));
                             courseItemList.addAll(items);
 
-                            if (courseSpinnerAdapter != null) {
-                                courseSpinnerAdapter.notifyDataSetChanged();
-                            }
-                            if (singleSkipCourseAdapter != null) {
-                                singleSkipCourseAdapter.notifyDataSetChanged();
-                            }
+                            if (courseSpinnerAdapter != null) courseSpinnerAdapter.notifyDataSetChanged();
+                            if (singleSkipCourseAdapter != null) singleSkipCourseAdapter.notifyDataSetChanged();
 
-                            if (prevSelectedCourse != null && spinnerCourses != null) {
+                            if (prevSelectedKey != null && spinnerCourses != null) {
                                 for (int i = 0; i < courseItemList.size(); i++) {
-                                    if (prevSelectedCourse.equals(courseItemList.get(i).code)) {
+                                    if (prevSelectedKey.equals(courseItemList.get(i).key)) {
                                         spinnerCourses.setSelection(i);
                                         break;
                                     }
                                 }
                             }
-                            if (prevSingleSkipCourse != null && spinnerSingleSkipCourse != null) {
+                            if (prevSingleSkipKey != null && spinnerSingleSkipCourse != null) {
                                 for (int i = 0; i < courseItemList.size(); i++) {
-                                    if (prevSingleSkipCourse.equals(courseItemList.get(i).code)) {
+                                    if (prevSingleSkipKey.equals(courseItemList.get(i).key)) {
                                         spinnerSingleSkipCourse.setSelection(i);
                                         break;
                                     }
@@ -556,22 +603,26 @@ public class AttendanceCalculatorFragment extends Fragment {
             return;
         }
 
+        int extraSim = "ALL".equals(selected.key)
+                ? activeSimulatedAbsences.values().stream().mapToInt(Integer::intValue).sum()
+                : activeSimulatedAbsences.getOrDefault(selected.key, 0);
+
         int curAttended = selected.attended;
-        int curTotal = selected.total;
-        float curPct = ((float) curAttended / curTotal) * 100f;
+        int curTotal = selected.total + extraSim;
+        double curPct = AttendanceEngine.percentage(curAttended, curTotal);
 
         int newAttended = curAttended;
         int newTotal = curTotal + singleSkipCount;
-        float newPct = ((float) newAttended / newTotal) * 100f;
-        float drop = Math.max(0f, curPct - newPct);
+        double newPct = AttendanceEngine.percentage(newAttended, newTotal);
+        double drop = Math.max(0.0, curPct - newPct);
 
         if (textSingleSkipDropBadge != null) {
             textSingleSkipDropBadge.setText(String.format(Locale.ENGLISH, "-%.2f%%", drop));
         }
 
-        int remaining = "ALL".equals(selected.code) ? totalClassesRemainingOverall
-                : remainingClassesMap.getOrDefault(selected.code, 0);
-        boolean isLab = Boolean.TRUE.equals(isLabCourseMap.get(selected.code));
+        int remaining = "ALL".equals(selected.key) ? totalClassesRemainingOverall
+                : remainingClassesMap.getOrDefault(selected.key, 0);
+        boolean isLab = selected.isLab || Boolean.TRUE.equals(isLabCourseMap.get(selected.key));
 
         if (isLab && isFatLabWeekActive) {
             if (layoutSingleSkipResult != null)
@@ -587,19 +638,19 @@ public class AttendanceCalculatorFragment extends Fragment {
             return;
         }
 
-        // Calendar-aware Point of No Return calculation:
-        // Max achievable attendance at LID if skipping singleSkipCount classes and then
-        // attending ALL remaining:
-        float maxRecoverable = (newTotal + remaining) > 0
-                ? ((float) (curAttended + remaining) / (newTotal + remaining)) * 100f
+        // Exact recovery formula without double counting skipped classes inside remaining:
+        // Attending all non-skipped remaining sessions yields (A + max(0, R - s)) / (T + max(R, s)).
+        long maxAttendableRemaining = Math.max(0L, (long) remaining - singleSkipCount);
+        long finalDenom = (long) curTotal + Math.max(remaining, singleSkipCount);
+        double maxRecoverable = remaining > 0
+                ? AttendanceEngine.percentage(curAttended + maxAttendableRemaining, finalDenom)
                 : newPct;
 
-        if (newPct >= 75f) {
+        if (AttendanceEngine.atLeast(newAttended, newTotal, 75.0)) {
             if (layoutSingleSkipResult != null)
                 layoutSingleSkipResult.setBackgroundResource(R.drawable.bg_sim_safe);
             textSingleSkipHeadline.setText(String.format(Locale.ENGLISH, "SAFE: Projected %.2f%% (≥ 75%%)", newPct));
-            int buffer = (int) Math.floor(((curAttended * 100.0) / 75.0) - newTotal);
-            buffer = Math.max(0, buffer);
+            long buffer = AttendanceEngine.algebraicSkipCapacity(newAttended, newTotal, 75.0);
             textSingleSkipDetail.setText(String.format(Locale.ENGLISH,
                     "Skipping %d %s of %s drops attendance from %.2f%% (%d/%d) to %.2f%% (%d/%d). You can still miss %d more %s before dropping below 75%%.",
                     singleSkipCount, singleSkipCount == 1 ? "class" : "classes", selected.code, curPct, curAttended,
@@ -609,7 +660,7 @@ public class AttendanceCalculatorFragment extends Fragment {
                 if (remaining > 0) {
                     textSingleSkipRecoverWarning.setVisibility(View.VISIBLE);
                     textSingleSkipRecoverWarning.setText(String.format(Locale.ENGLISH,
-                            "📅 Calendar Awareness: %d %s remaining till LID. Max achievable if you attend all remaining is %.2f%%.",
+                            "📅 Calendar Awareness: %d %s remaining till LID. Best possible final attendance after these skips is %.2f%%.",
                             remaining, remaining == 1 ? "class" : "classes", maxRecoverable));
                     textSingleSkipRecoverWarning.setTextColor(0xFF10B981);
                 } else {
@@ -621,8 +672,7 @@ public class AttendanceCalculatorFragment extends Fragment {
                 layoutSingleSkipResult.setBackgroundResource(R.drawable.bg_sim_warning);
             textSingleSkipHeadline
                     .setText(String.format(Locale.ENGLISH, "⚠️ SHORT: Projected %.2f%% (< 75%%)", newPct));
-            int mustAttend = (int) Math.ceil(((75.0 * newTotal) - (100.0 * newAttended)) / 25.0);
-            mustAttend = Math.max(1, mustAttend);
+            long mustAttend = AttendanceEngine.requiredAttendance(newAttended, newTotal, 75.0);
             textSingleSkipDetail.setText(String.format(Locale.ENGLISH,
                     "Skipping %d %s of %s drops attendance from %.2f%% (%d/%d) to %.2f%% (%d/%d). This drops below the 75%% mandatory threshold!",
                     singleSkipCount, singleSkipCount == 1 ? "class" : "classes", selected.code, curPct, curAttended,
@@ -630,17 +680,16 @@ public class AttendanceCalculatorFragment extends Fragment {
 
             if (textSingleSkipRecoverWarning != null) {
                 textSingleSkipRecoverWarning.setVisibility(View.VISIBLE);
-                if (remaining > 0 && maxRecoverable < 75.0f) {
-                    // POINT OF NO RETURN REACHED!
+                if (remaining > 0 && maxRecoverable < 75.0) {
                     textSingleSkipRecoverWarning.setText(String.format(Locale.ENGLISH,
-                            "🚨 POINT OF NO RETURN: Skipping %d %s drops you so low that you CANNOT recover to 75%% before semester end (LID)! Even if you attend 100%% of all %d remaining %s, your maximum final attendance will be %.2f%%.",
-                            singleSkipCount, singleSkipCount == 1 ? "class" : "classes", remaining,
-                            remaining == 1 ? "class" : "classes", maxRecoverable));
+                            "🚨 POINT OF NO RETURN: Skipping %d %s leaves only %d remaining %s before LID. Even attending 100%% of remaining classes yields %.2f%%.",
+                            singleSkipCount, singleSkipCount == 1 ? "class" : "classes",
+                            maxAttendableRemaining, maxAttendableRemaining == 1 ? "class" : "classes", maxRecoverable));
                     textSingleSkipRecoverWarning.setTextColor(0xFFF43F5E);
                 } else if (remaining > 0) {
                     textSingleSkipRecoverWarning.setText(String.format(Locale.ENGLISH,
-                            "⚠️ Recovery Window: You must attend the next %d classes out of %d remaining before LID to climb back to 75%% (Max achievable: %.2f%%).",
-                            mustAttend, remaining, maxRecoverable));
+                            "⚠️ Recovery Window: You must attend the next %d classes out of %d remaining to climb back to 75%% (Best final: %.2f%%).",
+                            mustAttend, maxAttendableRemaining, maxRecoverable));
                     textSingleSkipRecoverWarning.setTextColor(0xFFF59E0B);
                 } else {
                     textSingleSkipRecoverWarning.setText(String.format(Locale.ENGLISH,
@@ -652,28 +701,56 @@ public class AttendanceCalculatorFragment extends Fragment {
     }
 
     private void loadSemesterEndForecast() {
+        // The forecast may still be running when the calculator closes.
+        Context appContext = requireContext().getApplicationContext();
         disposables.add(
-                io.reactivex.rxjava3.core.Single.fromCallable(() -> {
-                    com.salmanmalvasi.studentcc.helpers.SkipAdvisorEngine engine = new com.salmanmalvasi.studentcc.helpers.SkipAdvisorEngine(
-                            requireContext());
-                    return engine.calculateSemesterEndProjection();
+                Single.fromCallable(() -> {
+                    SkipAdvisorEngine.SemesterProjection projection =
+                            new SkipAdvisorEngine(appContext).calculateSemesterEndProjection();
+                    AttendanceSimulation.Overlay simOverlay = AttendanceSimulation.load(appContext);
+                    return new Object[] { projection, simOverlay };
                 })
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(projection -> {
+                        .subscribe(pair -> {
+                            SkipAdvisorEngine.SemesterProjection projection =
+                                    (SkipAdvisorEngine.SemesterProjection) pair[0];
+                            AttendanceSimulation.Overlay simOverlay = (AttendanceSimulation.Overlay) pair[1];
                             if (projection == null || !isAdded())
                                 return;
 
                             totalClassesRemainingOverall = projection.totalClassesRemaining;
+                            totalClassesRemainingOverall = Math.max(0,
+                                    projection.totalClassesRemaining - simOverlay.totalMissed);
                             isFatLabWeekActive = projection.isFatLabWeek;
-                            if (projection.fatLabStartDate != null) {
-                                fatLabStartDateUtc = projection.fatLabStartDate.getTime();
+                            if (projection.estimatedSemesterEnd != null) {
+                                lidDate = Instant.ofEpochMilli(projection.estimatedSemesterEnd.getTime())
+                                        .atZone(AcademicSnapshot.CAMPUS_ZONE)
+                                        .toLocalDate();
+                                lidDateFormatted = lidDate.format(LID_DATE_FMT);
+                                fatLabStartDate = projection.fatLabStartDate != null
+                                        ? Instant.ofEpochMilli(projection.fatLabStartDate.getTime())
+                                                .atZone(AcademicSnapshot.CAMPUS_ZONE).toLocalDate()
+                                        : lidDate.minusDays(6);
+                                if (textDateRangeLidNote != null) {
+                                    textDateRangeLidNote.setText(
+                                            "* Attendance is strictly counted up to the Last Instructional Day (LID: "
+                                                    + lidDateFormatted + ") and never beyond.");
+                                }
+                            } else {
+                                lidDate = null;
+                                lidDateFormatted = null;
+                                fatLabStartDate = null;
                             }
+
                             remainingClassesMap.clear();
                             isLabCourseMap.clear();
 
                             if (textProjectionRemainingClasses != null) {
                                 textProjectionRemainingClasses.setText(projection.totalClassesRemaining + " classes");
+                                textProjectionRemainingClasses.setText(simOverlay.isActive()
+                                        ? totalClassesRemainingOverall + " (-" + simOverlay.totalMissed + " sim)"
+                                        : projection.totalClassesRemaining + " classes");
                             }
                             if (textProjectionRemainingDays != null) {
                                 textProjectionRemainingDays.setText(projection.estimatedDaysRemaining + " days");
@@ -687,25 +764,47 @@ public class AttendanceCalculatorFragment extends Fragment {
                                 layoutFatLabBanner.setVisibility(projection.isFatLabWeek ? View.VISIBLE : View.GONE);
                             }
 
-                            if (projection.estimatedSemesterEnd != null && textProjectionSubtitle != null) {
-                                SimpleDateFormat displayFmt = new SimpleDateFormat("dd MMM yyyy", Locale.ENGLISH);
-                                String lidStr = displayFmt.format(projection.estimatedSemesterEnd);
-                                textProjectionSubtitle
-                                        .setText("Calculated up to LID (" + lidStr + ") • Timetable cross-referenced");
+                            if (textProjectionSubtitle != null) {
+                                if (lidDateFormatted != null) {
+                                    textProjectionSubtitle.setText(projection.isEndPast
+                                            ? "Last Instructional Day passed (" + lidDateFormatted + ") • Semester concluded"
+                                            : "Calculated up to LID (" + lidDateFormatted + ") • Timetable cross-referenced");
+                                } else {
+                                    textProjectionSubtitle.setText("Teaching-end date unavailable in synced calendar");
+                                }
+                                String baseSubtitle = lidDateFormatted != null
+                                        ? (projection.isEndPast
+                                                ? "Last Instructional Day passed (" + lidDateFormatted + ") • Semester concluded"
+                                                : "Calculated up to LID (" + lidDateFormatted + ") • Timetable cross-referenced")
+                                        : "Teaching-end date unavailable in synced calendar";
+                                textProjectionSubtitle.setText(simOverlay.isActive()
+                                        ? "Simulated preview (-" + simOverlay.totalMissed + " classes) • " + baseSubtitle
+                                        : baseSubtitle);
                             }
 
+                            long sumMaxAttended = 0;
+                            long sumMaxTotal = 0;
                             if (containerCourseForecasts != null) {
                                 containerCourseForecasts.removeAllViews();
                                 LayoutInflater inflater = LayoutInflater.from(requireContext());
-                                for (Map.Entry<String, com.salmanmalvasi.studentcc.helpers.SkipAdvisorEngine.SemesterProjection.CourseProjection> entry : projection.courseProjections
-                                        .entrySet()) {
-                                    com.salmanmalvasi.studentcc.helpers.SkipAdvisorEngine.SemesterProjection.CourseProjection cp = entry
-                                            .getValue();
+                                for (SkipAdvisorEngine.SemesterProjection.CourseProjection cp
+                                        : projection.courseProjections.values()) {
                                     if (cp == null)
                                         continue;
 
-                                    remainingClassesMap.put(cp.courseCode, cp.remainingClasses);
-                                    isLabCourseMap.put(cp.courseCode, cp.isLab);
+                                    String key = cp.componentKey != null ? cp.componentKey : cp.courseCode;
+                                    remainingClassesMap.put(key, cp.remainingClasses);
+                                    int simMissed = simOverlay.missedForComponent(key);
+                                    int effTotal = cp.currentTotal + simMissed;
+                                    int effRem = Math.max(0, cp.remainingClasses - simMissed);
+                                    long finalDenom = (long) cp.currentTotal + Math.max(cp.remainingClasses, simMissed);
+                                    if (cp.currentTotal > 0) {
+                                        sumMaxAttended += (long) cp.currentAttended + effRem;
+                                        sumMaxTotal += finalDenom;
+                                    }
+
+                                    remainingClassesMap.put(key, effRem);
+                                    isLabCourseMap.put(key, cp.isLab);
 
                                     View row = inflater.inflate(R.layout.item_semester_subject_row,
                                             containerCourseForecasts, false);
@@ -733,92 +832,43 @@ public class AttendanceCalculatorFragment extends Fragment {
 
                                     txtMarksBadge.setText(
                                             String.format(Locale.ENGLISH, "Max: %.2f%%", cp.maxAchievableAttendance));
+                                    if (simMissed > 0 && effTotal > 0) {
+                                        double effPct = AttendanceEngine.percentage(cp.currentAttended, effTotal);
+                                        double simMaxPct = finalDenom > 0
+                                                ? AttendanceEngine.percentage((long) cp.currentAttended + effRem, finalDenom)
+                                                : effPct;
+                                        txtAttBadge.setText(String.format(Locale.ENGLISH, "%.2f%% (Sim)", effPct));
+                                        txtAttBadge.setTextColor(effPct >= 75.0 ? 0xFFF59E0B : 0xFFF43F5E);
+                                        txtClasses.setText(String.format(Locale.ENGLISH,
+                                                "%d/%d sim (-%d • was %d/%d) • %d left",
+                                                cp.currentAttended, effTotal, simMissed,
+                                                cp.currentAttended, cp.currentTotal, effRem));
+                                        txtMarksBadge.setText(String.format(Locale.ENGLISH, "Max: %.2f%%", simMaxPct));
+                                    } else {
+                                        txtAttBadge.setText(String.format(Locale.ENGLISH, "%.2f%%", cp.currentAttendance));
+                                        txtAttBadge.setTextColor(cp.currentAttendance >= 75.0f ? 0xFF10B981 : 0xFFF43F5E);
+                                        txtClasses.setText(String.format(Locale.ENGLISH, "%d/%d attended • %d classes left",
+                                                cp.currentAttended, cp.currentTotal, cp.remainingClasses));
+                                        txtMarksBadge.setText(
+                                                String.format(Locale.ENGLISH, "Max: %.2f%%", cp.maxAchievableAttendance));
+                                    }
                                     txtMarksBadge.setTextColor(0xFF10B981);
 
                                     containerCourseForecasts.addView(row);
                                 }
                             }
 
-                            // Re-run simulations so they update with calendar-awareness immediately
+                            if (textProjectionMaxOverall != null) {
+                                double overallMax = simOverlay.isActive() && sumMaxTotal > 0
+                                        ? AttendanceEngine.percentage(sumMaxAttended, sumMaxTotal)
+                                        : projection.maxAchievableOverall;
+                                textProjectionMaxOverall.setText(
+                                        String.format(Locale.ENGLISH, "%.2f%%", overallMax));
+                            }
+
                             runSingleSkipSimulation();
                             runTargetSimulation();
                         }, throwable -> android.util.Log.w("AttendanceCalc", "Could not load semester end forecast",
-                                throwable)));
-    }
-
-    private void loadLidDate() {
-        AppDatabase db = AppDatabase.getInstance(requireContext());
-        disposables.add(
-                db.calendarEventDao().getAll()
-                        .subscribeOn(Schedulers.io())
-                        .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(events -> {
-                            if (events == null || events.isEmpty())
-                                return;
-                            SimpleDateFormat monthFmt = new SimpleDateFormat("MMMM yyyy", Locale.ENGLISH);
-                            Calendar now = Calendar.getInstance();
-                            Calendar lidCandidate = null;
-
-                            for (com.salmanmalvasi.studentcc.models.CalendarEvent ce : events) {
-                                if (ce.text == null || ce.month == null)
-                                    continue;
-                                String fullText = (ce.text + " " + (ce.category != null ? ce.category : "") + " "
-                                        + (ce.type != null ? ce.type : "")).toLowerCase(Locale.ENGLISH);
-                                boolean isLid = fullText.matches(".*\\b(lid|l\\.i\\.d)\\b.*")
-                                        || fullText.contains("last instructional day")
-                                        || fullText.contains("last instruction day");
-                                if (isLid) {
-                                    try {
-                                        Date parsed = monthFmt.parse(ce.month);
-                                        if (parsed != null) {
-                                            Calendar candidate = Calendar.getInstance();
-                                            candidate.setTime(parsed);
-                                            candidate.set(Calendar.DAY_OF_MONTH, ce.date);
-                                            if (candidate.after(now)) {
-                                                if (lidCandidate == null || candidate.before(lidCandidate)) {
-                                                    lidCandidate = (Calendar) candidate.clone();
-                                                }
-                                            }
-                                        }
-                                    } catch (Exception ignored) {
-                                    }
-                                }
-                            }
-
-                            if (lidCandidate != null) {
-                                Calendar lidMidnight = (Calendar) lidCandidate.clone();
-                                lidMidnight.set(Calendar.HOUR_OF_DAY, 23);
-                                lidMidnight.set(Calendar.MINUTE, 59);
-                                lidMidnight.set(Calendar.SECOND, 59);
-                                lidMidnight.set(Calendar.MILLISECOND, 999);
-                                lidDateUtc = lidMidnight.getTimeInMillis();
-                                if (fatLabStartDateUtc == null) {
-                                    Calendar fatLabCal = (Calendar) lidCandidate.clone();
-                                    fatLabCal.add(Calendar.DATE, -7);
-                                    fatLabCal.set(Calendar.HOUR_OF_DAY, 0);
-                                    fatLabCal.set(Calendar.MINUTE, 0);
-                                    fatLabCal.set(Calendar.SECOND, 0);
-                                    fatLabCal.set(Calendar.MILLISECOND, 0);
-                                    fatLabStartDateUtc = fatLabCal.getTimeInMillis();
-                                }
-
-                                SimpleDateFormat displayFmt = new SimpleDateFormat("dd MMM yyyy", Locale.ENGLISH);
-                                lidDateFormatted = displayFmt.format(lidCandidate.getTime());
-
-                                if (layoutLidBanner != null) {
-                                    layoutLidBanner.setVisibility(View.VISIBLE);
-                                }
-                                if (textLidBanner != null) {
-                                    textLidBanner.setText("📌 Semester Ends on LID: " + lidDateFormatted
-                                            + " • Attendance counted only until then");
-                                }
-                                if (textDateRangeLidNote != null) {
-                                    textDateRangeLidNote.setText(
-                                            "* Attendance is strictly counted up to the Last Instructional Day (LID: "
-                                                    + lidDateFormatted + ") and never beyond.");
-                                }
-                            }
-                        }, throwable -> android.util.Log.w("AttendanceCalc", "Could not query calendar events for LID",
                                 throwable)));
     }
 
@@ -873,14 +923,14 @@ public class AttendanceCalculatorFragment extends Fragment {
             return;
         }
 
-        float targetPct;
+        double targetPct;
         try {
-            targetPct = Float.parseFloat(targetStr);
+            targetPct = Double.parseDouble(targetStr);
         } catch (Exception e) {
             return;
         }
 
-        if (targetPct <= 0 || targetPct >= 100) {
+        if (!Double.isFinite(targetPct) || targetPct <= 0 || targetPct >= 100) {
             textSimHeadline.setText("Target out of bounds");
             textSimResult.setText("Target percentage must be between 1% and 99%.");
             if (textSurplusSkipBadge != null)
@@ -904,19 +954,23 @@ public class AttendanceCalculatorFragment extends Fragment {
             return;
         }
 
-        int curAttended = selected.attended;
-        int curTotal = selected.total;
-        float curPct = ((float) curAttended / curTotal) * 100f;
+        int extraSim = "ALL".equals(selected.key)
+                ? activeSimulatedAbsences.values().stream().mapToInt(Integer::intValue).sum()
+                : activeSimulatedAbsences.getOrDefault(selected.key, 0);
 
-        int remaining = "ALL".equals(selected.code) ? totalClassesRemainingOverall
-                : remainingClassesMap.getOrDefault(selected.code, 0);
-        boolean isLab = Boolean.TRUE.equals(isLabCourseMap.get(selected.code));
+        int curAttended = selected.attended;
+        int curTotal = selected.total + extraSim;
+        double curPct = AttendanceEngine.percentage(curAttended, curTotal);
+
+        boolean scheduleKnown = latestSchedule != null && latestSchedule.hasKnownEnd();
+        int remaining = "ALL".equals(selected.key) ? totalClassesRemainingOverall
+                : remainingClassesMap.getOrDefault(selected.key, 0);
+        boolean isLab = selected.isLab || Boolean.TRUE.equals(isLabCourseMap.get(selected.key));
 
         if (isLab && isFatLabWeekActive) {
             remaining = 0;
         }
 
-        // Show lab locked badge only if FAT Lab week is active
         if (textSurplusSkipBadge != null) {
             if (isLab && isFatLabWeekActive) {
                 textSurplusSkipBadge.setVisibility(View.VISIBLE);
@@ -926,19 +980,28 @@ public class AttendanceCalculatorFragment extends Fragment {
             }
         }
 
-        if (curPct >= targetPct) {
-            int bunkable = (int) Math.floor(((curAttended * 100.0) / targetPct) - curTotal);
-            bunkable = Math.max(0, bunkable);
+        if (AttendanceEngine.atLeast(curAttended, curTotal, targetPct)) {
+            long algebraicBunkable = AttendanceEngine.algebraicSkipCapacity(curAttended, curTotal, targetPct);
+            long bunkable = scheduleKnown ? Math.min(algebraicBunkable, remaining) : algebraicBunkable;
 
             layoutSimResult.setBackgroundResource(R.drawable.bg_sim_safe);
             if (bunkable > 0) {
                 textSimHeadline.setText(String.format(Locale.ENGLISH, "🎉 You can safely bunk %d %s!",
                         bunkable, bunkable == 1 ? "class" : "classes"));
-                float afterBunkPct = (float) curAttended / (curTotal + bunkable) * 100f;
+                double afterBunkPct = AttendanceEngine.percentage(curAttended, curTotal + bunkable);
+                String boundNote = (scheduleKnown && algebraicBunkable > remaining)
+                        ? String.format(Locale.ENGLISH, " (Capped by %d remaining scheduled %s before LID)",
+                                remaining, remaining == 1 ? "class" : "classes")
+                        : "";
                 textSimResult.setText(String.format(Locale.ENGLISH,
-                        "Current is %.2f%% (%d/%d). Missing %d more %s keeps your standing at %.2f%% (Target: %.2f%%).",
-                        curPct, curAttended, curTotal, bunkable, bunkable == 1 ? "class" : "classes", afterBunkPct,
-                        targetPct));
+                        "Current is %.2f%% (%d/%d). Missing %d more %s keeps your standing at %.2f%% (Target: %.2f%%).%s",
+                        curPct, curAttended, curTotal, bunkable, bunkable == 1 ? "class" : "classes",
+                        afterBunkPct, targetPct, boundNote));
+            } else if (scheduleKnown && remaining == 0 && algebraicBunkable > 0) {
+                textSimHeadline.setText("✅ Safe — no remaining classes before LID.");
+                textSimResult.setText(String.format(Locale.ENGLISH,
+                        "Current attendance is %.2f%% (%d/%d), above your %.2f%% target, with 0 scheduled classes left.",
+                        curPct, curAttended, curTotal, targetPct));
             } else {
                 textSimHeadline.setText("⚡ On the edge! Cannot miss any classes.");
                 textSimResult.setText(String.format(Locale.ENGLISH,
@@ -957,23 +1020,29 @@ public class AttendanceCalculatorFragment extends Fragment {
                 }
             }
         } else {
-
-            int mustAttend = (int) Math.ceil(((targetPct * curTotal) - (100.0 * curAttended)) / (100.0 - targetPct));
-            mustAttend = Math.max(1, mustAttend);
+            long mustAttend = AttendanceEngine.requiredAttendance(curAttended, curTotal, targetPct);
 
             layoutSimResult.setBackgroundResource(R.drawable.bg_sim_warning);
             textSimHeadline.setText(String.format(Locale.ENGLISH, "⚠️ Attend next %d consecutive %s!",
                     mustAttend, mustAttend == 1 ? "class" : "classes"));
-            float afterAttendPct = (float) (curAttended + mustAttend) / (curTotal + mustAttend) * 100f;
+            double afterAttendPct = AttendanceEngine.percentage(curAttended + mustAttend, curTotal + mustAttend);
             textSimResult.setText(String.format(Locale.ENGLISH,
-                    "Current is %.2f%% (%d/%d). Attend %d %s in a row without missing to recover to %.2f%%.",
+                    "Current is %.2f%% (%d/%d). Attend %d %s in a row without missing to reach %.2f%%.",
                     curPct, curAttended, curTotal, mustAttend, mustAttend == 1 ? "class" : "classes", afterAttendPct));
 
             if (textTargetSimPointOfNoReturn != null) {
                 if (isLab && isFatLabWeekActive) {
                     textTargetSimPointOfNoReturn.setVisibility(View.VISIBLE);
                     textTargetSimPointOfNoReturn.setText(
-                            "🔒 Lab Attendance Locked: FAT Lab week is active. Lab attendance was locked a week before LID. It is impossible to attend more lab classes.");
+                            "🔒 Lab Attendance Locked: FAT Lab week is active. It is impossible to attend more lab classes.");
+                    textTargetSimPointOfNoReturn.setTextColor(0xFFF43F5E);
+                } else if (scheduleKnown && (mustAttend < 0 || mustAttend > remaining)) {
+                    double bestFinal = AttendanceEngine.percentage(curAttended + remaining, curTotal + remaining);
+                    textTargetSimPointOfNoReturn.setVisibility(View.VISIBLE);
+                    textTargetSimPointOfNoReturn.setText(String.format(Locale.ENGLISH,
+                            "🚨 POINT OF NO RETURN: Need %d consecutive %s but only %d %s left before LID (Best possible final: %.2f%%).",
+                            mustAttend, mustAttend == 1 ? "class" : "classes",
+                            remaining, remaining == 1 ? "class" : "classes", bestFinal));
                     textTargetSimPointOfNoReturn.setTextColor(0xFFF43F5E);
                 } else {
                     textTargetSimPointOfNoReturn.setVisibility(View.GONE);
@@ -984,45 +1053,43 @@ public class AttendanceCalculatorFragment extends Fragment {
 
     private void calculateDateRangeImpact() {
         try {
-            if (startDateUtc == null || endDateUtc == null) {
-                String missingDate = startDateUtc == null
-                        ? (endDateUtc == null ? "both start and end dates" : "start date")
+            if (startDate == null || endDate == null) {
+                String missingDate = startDate == null
+                        ? (endDate == null ? "both start and end dates" : "start date")
                         : "end date";
                 Toast.makeText(requireContext(), "Please pick " + missingDate, Toast.LENGTH_SHORT).show();
                 return;
             }
-            if (endDateUtc < startDateUtc) {
+            if (endDate.isBefore(startDate)) {
                 Toast.makeText(requireContext(), "End date must be after start date", Toast.LENGTH_SHORT).show();
                 return;
             }
 
-            if (lidDateUtc != null) {
-                if (startDateUtc > lidDateUtc) {
+            if (lidDate != null) {
+                if (startDate.isAfter(lidDate)) {
                     Toast.makeText(requireContext(), "Selected start date is after Last Instructional Day ("
                             + lidDateFormatted + "). No attendance counted.", Toast.LENGTH_LONG).show();
+                    coursePreview.removeAllViews();
+                    buttonApply.setEnabled(false);
                     return;
                 }
-                if (endDateUtc > lidDateUtc) {
-                    endDateUtc = lidDateUtc;
-                    inputEnd.setText(lidDateFormatted);
+                if (endDate.isAfter(lidDate)) {
+                    endDate = lidDate;
+                    inputEnd.setText(endDate.format(DISPLAY_DATE_FMT));
                     Toast.makeText(requireContext(),
                             "Date range capped at Last Instructional Day (LID: " + lidDateFormatted + ")",
                             Toast.LENGTH_SHORT).show();
                 }
             }
 
-            long daysDiff = (endDateUtc - startDateUtc) / (1000 * 60 * 60 * 24) + 1;
+            long daysDiff = java.time.temporal.ChronoUnit.DAYS.between(startDate, endDate) + 1;
             if (daysDiff > 365) {
                 Toast.makeText(requireContext(), "Date range too large (max 365 days)", Toast.LENGTH_SHORT).show();
                 return;
             }
 
-            SharedPreferences sp = SettingsRepository.getSharedPreferences(requireContext());
-            int total = sp.getInt("totalClasses", 0);
-            int attended = sp.getInt("attendedClasses", 0);
-
             buttonApply.setEnabled(false);
-            computeSlotMissesAndPreview(total, attended);
+            computeSlotMissesAndPreview(startDate, endDate);
         } catch (Exception e) {
             android.util.Log.e("AttendanceCalc", "Error calculating attendance", e);
             Toast.makeText(requireContext(), "Error calculating attendance: " + e.getMessage(), Toast.LENGTH_SHORT)
@@ -1030,182 +1097,93 @@ public class AttendanceCalculatorFragment extends Fragment {
         }
     }
 
-    private final Map<Integer, Integer> lastSlotMissed = new HashMap<>();
-    private final List<SlotPreview> lastSlotPreview = new ArrayList<>();
-
-    private void computeSlotMissesAndPreview(int overallTotal, int overallAttended) {
-        AppDatabase db = AppDatabase.getInstance(requireContext());
-        TimetableDao timetableDao = db.timetableDao();
-        lastSlotMissed.clear();
+    private void computeSlotMissesAndPreview(LocalDate from, LocalDate to) {
+        lastPlannedSessions.clear();
         lastSlotPreview.clear();
-
-        List<Single<DaySchedule>> timetableRequests = new ArrayList<>();
-        List<com.salmanmalvasi.studentcc.models.CalendarEvent> allCalendarEvents = new ArrayList<>();
-        try {
-            allCalendarEvents = db.calendarEventDao().getAll().blockingGet();
-        } catch (Exception ignored) {
-        }
-
-        Calendar c = Calendar.getInstance();
-        c.setTimeInMillis(startDateUtc);
-        SimpleDateFormat mFormat = new SimpleDateFormat("MMMM yyyy", Locale.ENGLISH);
-
-        while (c.getTimeInMillis() <= endDateUtc) {
-            if (lidDateUtc != null && c.getTimeInMillis() > lidDateUtc) {
-                // Strictly stop counting at LID
-                break;
-            }
-
-            int calDay = c.get(Calendar.DAY_OF_WEEK);
-            if (calDay == Calendar.SUNDAY) {
-                c.add(Calendar.DATE, 1);
-                continue;
-            }
-
-            boolean isHoliday = false;
-            int dayOfMonth = c.get(Calendar.DAY_OF_MONTH);
-            String monthLabel = mFormat.format(c.getTime());
-
-            if (allCalendarEvents != null) {
-                for (com.salmanmalvasi.studentcc.models.CalendarEvent event : allCalendarEvents) {
-                    if (event != null && event.date == dayOfMonth && monthLabel.equalsIgnoreCase(event.month)) {
-                        String type = event.type != null ? event.type.toLowerCase(Locale.ENGLISH) : "";
-                        String text = event.text != null ? event.text.toLowerCase(Locale.ENGLISH) : "";
-                        if (type.contains("holiday") || text.contains("holiday") ||
-                                text.contains("no instructional") || text.contains("non-instructional") ||
-                                text.contains("vacation")) {
-                            isHoliday = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (!isHoliday) {
-                int dayIndex = calDay - 1; // 0..6
-                final boolean isFatLabDay = fatLabStartDateUtc != null && c.getTimeInMillis() >= fatLabStartDateUtc;
-                timetableRequests.add(timetableDao.get(dayIndex).map(list -> new DaySchedule(list, isFatLabDay)));
-            }
-            c.add(Calendar.DATE, 1);
-        }
-
-        if (timetableRequests.isEmpty()) {
-            Toast.makeText(requireContext(), "No classes scheduled in the selected range", Toast.LENGTH_SHORT).show();
-            coursePreview.removeAllViews();
-            buttonApply.setEnabled(false);
-            return;
-        }
+        coursePreview.removeAllViews();
 
         final boolean skipOnePerDay = chipLeaveOnePerDay != null && chipLeaveOnePerDay.isChecked();
+        Context appContext = requireContext().getApplicationContext();
 
         disposables.add(
-                Single.zip(timetableRequests, objects -> {
-                    Map<Integer, Integer> previewCounts = new HashMap<>();
-                    Map<Integer, Integer> applyCounts = new HashMap<>();
+                Single.fromCallable(() -> {
+                    AcademicSnapshot snapshot = new AcademicRepository(appContext).read();
+                    AcademicRepository.Scope scope = new AcademicRepository.Scope(snapshot.account, snapshot.semester);
+                    ScheduleRepository.Overrides overrides = new ScheduleOverrideRepository(appContext).read(scope);
+                    ScheduleRepository schedule = new ScheduleRepository(snapshot, overrides);
 
-                    for (Object obj : objects) {
-                        DaySchedule daySchedule = (DaySchedule) obj;
-                        List<Timetable.AllData> dayData = daySchedule.data;
-                        if (dayData == null)
-                            continue;
-
-                        if (skipOnePerDay) {
-                            for (Timetable.AllData item : dayData) {
-                                if (item == null || item.slotId == 0)
-                                    continue;
-                                boolean isLab = isLabCourse(item.courseCode, item.courseType);
-                                if (daySchedule.isFatLabDay && isLab)
-                                    continue; // Lab attendance locked during FAT Lab week
-                                int previewIncrement = isLab ? 2 : 1;
-                                previewCounts.put(item.slotId,
-                                        previewCounts.getOrDefault(item.slotId, 0) + previewIncrement);
-                                applyCounts.put(item.slotId, applyCounts.getOrDefault(item.slotId, 0) + 1);
-                                break; // Only 1 class skipped for this day
-                            }
-                        } else {
-                            for (Timetable.AllData item : dayData) {
-                                if (item == null || item.slotId == 0)
-                                    continue;
-                                boolean isLab = isLabCourse(item.courseCode, item.courseType);
-                                if (daySchedule.isFatLabDay && isLab)
-                                    continue; // Lab attendance locked during FAT Lab week
-                                int previewIncrement = isLab ? 2 : 1;
-                                previewCounts.put(item.slotId,
-                                        previewCounts.getOrDefault(item.slotId, 0) + previewIncrement);
-                                applyCounts.put(item.slotId, applyCounts.getOrDefault(item.slotId, 0) + 1);
+                    List<ScheduleRepository.Session> allSessions = schedule.between(from, to);
+                    List<ScheduleRepository.Session> selectedSessions = new ArrayList<>();
+                    if (skipOnePerDay) {
+                        java.util.Set<LocalDate> coveredDays = new java.util.HashSet<>();
+                        for (ScheduleRepository.Session s : allSessions) {
+                            if (coveredDays.add(s.date)) {
+                                selectedSessions.add(s);
                             }
                         }
+                    } else {
+                        selectedSessions.addAll(allSessions);
                     }
-                    return new Object[] { previewCounts, applyCounts };
+
+                    AttendanceEngine.Result eval = AttendanceEngine.evaluate(
+                            snapshot, schedule, new AttendancePolicy(75.0, 85.0), selectedSessions, "");
+                    return new Object[] { snapshot, selectedSessions, eval };
                 })
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(pair -> {
+                            AcademicSnapshot snapshot = (AcademicSnapshot) pair[0];
                             @SuppressWarnings("unchecked")
-                            Map<Integer, Integer> previewCounts = (Map<Integer, Integer>) pair[0];
-                            @SuppressWarnings("unchecked")
-                            Map<Integer, Integer> applyCounts = (Map<Integer, Integer>) pair[1];
+                            List<ScheduleRepository.Session> sessions = (List<ScheduleRepository.Session>) pair[1];
+                            AttendanceEngine.Result eval = (AttendanceEngine.Result) pair[2];
 
-                            lastSlotMissed.clear();
-                            lastSlotMissed.putAll(applyCounts);
-                            renderSlotPreview(db, previewCounts);
-                        }, throwable -> {
-                            android.util.Log.e("AttendanceCalc", "Error counting missed slots", throwable);
-                            Toast.makeText(requireContext(), "Error computing missed slots", Toast.LENGTH_SHORT).show();
-                        }));
+                            lastPlannedSessions.clear();
+                            lastPlannedSessions.addAll(sessions);
 
-    }
+                            if (sessions.isEmpty()) {
+                                Toast.makeText(requireContext(), "No scheduled classes in the selected date range",
+                                        Toast.LENGTH_SHORT).show();
+                                buttonApply.setEnabled(false);
+                                return;
+                            }
 
-    private void renderSlotPreview(AppDatabase db, Map<Integer, Integer> slotMissedMap) {
-        coursePreview.removeAllViews();
-        buttonApply.setEnabled(false);
+                            Map<String, List<String>> slotLabels = new HashMap<>();
+                            for (ScheduleRepository.Session s : sessions) {
+                                slotLabels.computeIfAbsent(s.componentKey, k -> new ArrayList<>());
+                                if (!slotLabels.get(s.componentKey).contains(s.slotLabel)) {
+                                    slotLabels.get(s.componentKey).add(s.slotLabel);
+                                }
+                            }
 
-        if (slotMissedMap == null || slotMissedMap.isEmpty()) {
-            Toast.makeText(requireContext(), "No classes found for the selected range", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        CoursesDao coursesDao = db.coursesDao();
-        List<Single<SlotPreview>> previewSingles = new ArrayList<>();
-
-        for (Map.Entry<Integer, Integer> entry : slotMissedMap.entrySet()) {
-            final int slotId = entry.getKey();
-            final int missedCount = entry.getValue();
-
-            previewSingles.add(
-                    coursesDao.getCourse(slotId)
-                            .onErrorReturn(throwable -> new Course.AllData())
-                            .map(courseData -> {
-                                String slotLabel = (courseData != null && !TextUtils.isEmpty(courseData.slot))
-                                        ? courseData.slot
-                                        : "Slot " + slotId;
-                                String courseCode = courseData != null ? courseData.courseCode : null;
-                                String courseTitle = courseData != null ? courseData.courseTitle : null;
-                                return new SlotPreview(slotId, slotLabel, courseCode, courseTitle, missedCount);
-                            }));
-        }
-
-        disposables.add(
-                Single.zip(previewSingles, objects -> {
-                    List<SlotPreview> previews = new ArrayList<>(objects.length);
-                    for (Object obj : objects) {
-                        previews.add((SlotPreview) obj);
-                    }
-                    Collections.sort(previews, (a, b) -> {
-                        String codeA = a.courseCode != null ? a.courseCode : "";
-                        String codeB = b.courseCode != null ? b.courseCode : "";
-                        return codeA.compareToIgnoreCase(codeB);
-                    });
-                    return previews;
-                })
-                        .subscribeOn(Schedulers.io())
-                        .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(previewList -> {
                             lastSlotPreview.clear();
-                            lastSlotPreview.addAll(previewList);
+                            for (AttendanceEngine.Impact impact : eval.impacts) {
+                                if (impact.missedUnits <= 0) continue;
+                                String joinedSlots = String.join("+",
+                                        slotLabels.getOrDefault(impact.component.key, java.util.Collections.emptyList()));
+                                lastSlotPreview.add(new SlotPreview(
+                                        impact.component.key,
+                                        joinedSlots,
+                                        impact.component.code,
+                                        impact.component.title,
+                                        impact.component.lab,
+                                        impact.missedUnits,
+                                        impact.before,
+                                        impact.after));
+                            }
 
                             coursePreview.removeAllViews();
-                            for (SlotPreview preview : previewList) {
+                            if (!Double.isNaN(eval.before) && !Double.isNaN(eval.after)) {
+                                Chip summaryChip = new Chip(requireContext());
+                                summaryChip.setText(String.format(Locale.ENGLISH,
+                                        "Overall: %.2f%% → %.2f%% (-%d %s)",
+                                        eval.before, eval.after, eval.missedUnits,
+                                        eval.missedUnits == 1 ? "unit" : "units"));
+                                summaryChip.setCheckable(false);
+                                summaryChip.setClickable(false);
+                                coursePreview.addView(summaryChip);
+                            }
+
+                            for (SlotPreview preview : lastSlotPreview) {
                                 Chip chip = new Chip(requireContext());
                                 chip.setText(buildPreviewLabel(preview));
                                 chip.setCheckable(false);
@@ -1213,17 +1191,20 @@ public class AttendanceCalculatorFragment extends Fragment {
                                 coursePreview.addView(chip);
                             }
 
-                            boolean hasResults = !previewList.isEmpty();
+                            boolean hasResults = !lastSlotPreview.isEmpty();
                             buttonApply.setEnabled(hasResults);
                             if (hasResults) {
                                 Toast.makeText(requireContext(),
-                                        "Found " + previewList.size() + " affected course slots", Toast.LENGTH_SHORT)
-                                        .show();
+                                        "Found " + lastSlotPreview.size() + " affected components ("
+                                                + eval.missedUnits + " units)",
+                                        Toast.LENGTH_SHORT).show();
+                            } else {
+                                Toast.makeText(requireContext(), "No classes found for the selected range",
+                                        Toast.LENGTH_SHORT).show();
                             }
                         }, throwable -> {
-                            android.util.Log.e("AttendanceCalc", "Slot preview error", throwable);
-                            Toast.makeText(requireContext(), "Error preparing preview: " + throwable.getMessage(),
-                                    Toast.LENGTH_SHORT).show();
+                            android.util.Log.e("AttendanceCalc", "Error computing missed slots", throwable);
+                            Toast.makeText(requireContext(), "Error computing missed slots", Toast.LENGTH_SHORT).show();
                         }));
     }
 
@@ -1236,94 +1217,173 @@ public class AttendanceCalculatorFragment extends Fragment {
         } else {
             sb.append("Course");
         }
+        if (preview.isLab) {
+            sb.append(" [Lab]");
+        }
         if (!TextUtils.isEmpty(preview.slotLabel)) {
             sb.append(" (").append(preview.slotLabel).append(")");
         }
-        sb.append(" : -").append(preview.missedCount).append(preview.missedCount == 1 ? " class" : " classes");
+        sb.append(" : -").append(preview.missedCount).append(preview.missedCount == 1 ? " unit" : " units");
+        if (Double.isFinite(preview.beforePct) && Double.isFinite(preview.afterPct)) {
+            sb.append(String.format(Locale.ENGLISH, " (%.2f%% → %.2f%%)", preview.beforePct, preview.afterPct));
+        }
         return sb.toString();
     }
 
+    /**
+     * Applies the calculated absences ONLY to local preview state and persists a local scenario
+     * in PlanRepository; official Room attendance records remain untouched.
+     */
     private void applyChanges() {
-        if (lastSlotMissed.isEmpty()) {
+        if (lastPlannedSessions.isEmpty() || latestSnapshot == null) {
             Toast.makeText(requireContext(), "No changes to apply", Toast.LENGTH_SHORT).show();
             return;
         }
 
-        AppDatabase db = AppDatabase.getInstance(requireContext());
-        AttendanceDao attendanceDao = db.attendanceDao();
+        PlanRepository.Plan plan = new PlanRepository.Plan();
+        plan.label = startDate + " to " + endDate;
+        plan.baseline = latestSnapshot.generation;
+        plan.from = startDate.toString();
+        plan.to = endDate.toString();
+        plan.componentKey = "";
+        plan.mode = chipLeaveOnePerDay != null && chipLeaveOnePerDay.isChecked() ? "Dates (1/day)" : "Dates";
+        final AcademicSnapshot snapshot = latestSnapshot;
+        final LocalDate from = startDate;
+        final LocalDate to = endDate;
+        final String mode = chipLeaveOnePerDay != null && chipLeaveOnePerDay.isChecked() ? "Dates (1/day)" : "Dates";
+        final List<ScheduleRepository.Session> sessions = new ArrayList<>(lastPlannedSessions);
+        Context appContext = requireContext().getApplicationContext();
 
-        List<Completable> updates = new ArrayList<>();
-        for (Map.Entry<Integer, Integer> entry : lastSlotMissed.entrySet()) {
-            final int slotId = entry.getKey();
-            final int missedCount = entry.getValue();
-            if (missedCount <= 0)
-                continue;
-
-            updates.add(
-                    attendanceDao.getAttendanceByCourseId(slotId)
-                            .flatMapCompletable(att -> {
-                                if (att == null)
-                                    return Completable.complete();
-                                int newTotal = (att.total != null ? att.total : 0) + missedCount;
-                                int newPct = newTotal > 0
-                                        ? (int) Math
-                                                .round(((att.attended != null ? att.attended : 0) * 100.0) / newTotal)
-                                        : 0;
-                                return attendanceDao.updateTotals(att.courseId, newTotal, newPct);
-                            })
-                            .onErrorComplete());
+        activeSimulatedAbsences.clear();
+        for (ScheduleRepository.Session session : lastPlannedSessions) {
+            plan.sessionIds.add(session.id);
+            activeSimulatedAbsences.put(
+                    session.componentKey,
+                    activeSimulatedAbsences.getOrDefault(session.componentKey, 0) + session.units);
         }
-
+        buttonApply.setEnabled(false);
         disposables.add(
-                Completable.merge(updates)
+                io.reactivex.rxjava3.core.Completable.fromAction(() ->
+                        AttendanceSimulation.saveCalculatorPreview(
+                                appContext, snapshot, from, to, mode, sessions))
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(() -> {
-                            Toast.makeText(requireContext(), "Attendance preview applied successfully",
+                            if (!isAdded()) return;
+                            com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(appContext);
+                            showSimulatedAttendanceOnHome();
+                            Toast.makeText(appContext,
+                                    "Simulated attendance is on your home schedule. Official VTOP is unchanged.",
                                     Toast.LENGTH_LONG).show();
-                            buttonApply.setEnabled(false);
-                            setupOverviewAndCourses();
-                        }, throwable -> {
-                            android.util.Log.e("AttendanceCalc", "Apply error", throwable);
-                            Toast.makeText(requireContext(), "Error applying changes: " + throwable.getMessage(),
-                                    Toast.LENGTH_SHORT).show();
+                        }, error -> {
+                            if (isAdded()) {
+                                buttonApply.setEnabled(true);
+                                Toast.makeText(requireContext(), "Could not save simulation preview",
+                                        Toast.LENGTH_SHORT).show();
+                            }
                         }));
     }
 
-    private static class DaySchedule {
-        final List<Timetable.AllData> data;
-        final boolean isFatLabDay;
-
-        DaySchedule(List<Timetable.AllData> data, boolean isFatLabDay) {
-            this.data = data;
-            this.isFatLabDay = isFatLabDay;
-        }
+    private void clearSimulation() {
+        Context appContext = requireContext().getApplicationContext();
+        disposables.add(
+                io.reactivex.rxjava3.core.Completable.fromAction(() ->
+                        AttendanceSimulation.clearActivePlans(appContext))
+                        .subscribeOn(Schedulers.io())
+                        .observeOn(AndroidSchedulers.mainThread())
+                        .subscribe(() -> {
+                            if (!isAdded()) return;
+                            activeSimulatedAbsences.clear();
+                            latestSimOverlay = AttendanceSimulation.empty();
+                            updateActiveSimulationCard(latestSimOverlay);
+                            if (buttonApply != null) {
+                                buttonApply.setEnabled(!lastSlotPreview.isEmpty());
+                            }
+                            requireContext().sendBroadcast(
+                                    new Intent("DATA_UPDATED").setPackage(requireContext().getPackageName()));
+                            refreshAllData();
+                            Toast.makeText(requireContext(),
+                                    "Simulation cleared. Showing official VTOP attendance.",
+                                    Toast.LENGTH_SHORT).show();
+                        }, error -> {}));
     }
 
-    private boolean isLabCourse(String courseCode, String type) {
-        if (courseCode != null && Boolean.TRUE.equals(isLabCourseMap.get(courseCode))) {
-            return true;
+    private void setCourseForecastsExpanded(boolean expanded) {
+        if (containerCourseForecasts == null || btnToggleCourseForecasts == null) return;
+        containerCourseForecasts.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        btnToggleCourseForecasts.setText(expanded
+                ? "Hide course-wise attendance ▲"
+                : "View course-wise max attendance ▼");
+    }
+
+    /**
+     * Closes the calculator so the home timetable is visible. Home reloads the saved
+     * simulation overlay and draws the simulated percentage on each class card.
+     */
+    private void showSimulatedAttendanceOnHome() {
+        if (!isAdded()) return;
+        FragmentManager fragmentManager = getParentFragmentManager();
+        if (!fragmentManager.isStateSaved()) {
+            fragmentManager.popBackStack();
         }
-        if (type != null) {
-            String lower = type.toLowerCase(Locale.ENGLISH);
-            return lower.contains("lab") || lower.contains("practical") || lower.contains("ela");
+        Context context = requireContext();
+        context.sendBroadcast(new Intent("DATA_UPDATED").setPackage(context.getPackageName()));
+    }
+
+    private void updateActiveSimulationCard(AttendanceSimulation.Overlay simOverlay) {
+        boolean active = simOverlay != null && simOverlay.isActive();
+        if (cardActiveSimulation != null) {
+            cardActiveSimulation.setVisibility(active ? View.VISIBLE : View.GONE);
         }
-        return false;
+        if (btnClearLeaveSim != null) {
+            btnClearLeaveSim.setVisibility(active ? View.VISIBLE : View.GONE);
+        }
+        if (!active) return;
+        if (textActiveSimBadge != null) {
+            textActiveSimBadge.setText(String.format(Locale.ENGLISH, "-%d %s",
+                    simOverlay.totalMissed, simOverlay.totalMissed == 1 ? "class" : "classes"));
+        }
+        if (textActiveSimSummary != null) {
+            StringBuilder sb = new StringBuilder();
+            if (simOverlay.officialTotal > 0) {
+                sb.append(String.format(Locale.ENGLISH,
+                        "Overall: %.2f%% (%d/%d) → %.2f%% (%d/%d simulated)",
+                        simOverlay.officialPercentage,
+                        simOverlay.officialAttended,
+                        simOverlay.officialTotal,
+                        simOverlay.simulatedPercentage,
+                        simOverlay.officialAttended,
+                        simOverlay.simulatedTotal));
+            } else {
+                sb.append("Simulated absences applied to your classes.");
+            }
+            if (!simOverlay.activePlanLabel.isEmpty()) {
+                sb.append("\nPlan: ").append(simOverlay.activePlanLabel);
+            }
+            textActiveSimSummary.setText(sb.toString());
+        }
     }
 
     private static class SlotPreview {
-        final int slotId;
+        final String componentKey;
         final String slotLabel;
         final String courseCode;
         final String courseTitle;
+        final boolean isLab;
         final int missedCount;
+        final double beforePct;
+        final double afterPct;
 
-        SlotPreview(int slotId, String slotLabel, String courseCode, String courseTitle, int missedCount) {
-            this.slotId = slotId;
+        SlotPreview(String componentKey, String slotLabel, String courseCode, String courseTitle,
+                boolean isLab, int missedCount, double beforePct, double afterPct) {
+            this.componentKey = componentKey;
             this.slotLabel = slotLabel;
             this.courseCode = courseCode;
             this.courseTitle = courseTitle;
+            this.isLab = isLab;
             this.missedCount = missedCount;
+            this.beforePct = beforePct;
+            this.afterPct = afterPct;
         }
     }
 
@@ -1341,7 +1401,8 @@ public class AttendanceCalculatorFragment extends Fragment {
         super.onPause();
         try {
             requireContext().unregisterReceiver(syncReceiver);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -1356,28 +1417,14 @@ public class AttendanceCalculatorFragment extends Fragment {
                 .build();
         datePicker.show(getParentFragmentManager(), "DATE_PICKER");
         datePicker.addOnPositiveButtonClickListener(selection -> {
-            Calendar calendar = Calendar.getInstance();
-            calendar.setTimeInMillis(selection);
-            SimpleDateFormat sdf = new SimpleDateFormat("dd-MM-yyyy", Locale.getDefault());
-            editText.setText(sdf.format(calendar.getTime()));
-
-            long normalizedTime = normalizeToMidnight(selection);
+            LocalDate picked = Instant.ofEpochMilli(selection).atZone(ZoneOffset.UTC).toLocalDate();
+            editText.setText(picked.format(DISPLAY_DATE_FMT));
             if (editText == inputStart) {
-                startDateUtc = normalizedTime;
+                startDate = picked;
             } else if (editText == inputEnd) {
-                endDateUtc = normalizedTime;
+                endDate = picked;
             }
         });
-    }
-
-    private long normalizeToMidnight(long timestamp) {
-        Calendar calendar = Calendar.getInstance();
-        calendar.setTimeInMillis(timestamp);
-        calendar.set(Calendar.HOUR_OF_DAY, 0);
-        calendar.set(Calendar.MINUTE, 0);
-        calendar.set(Calendar.SECOND, 0);
-        calendar.set(Calendar.MILLISECOND, 0);
-        return calendar.getTimeInMillis();
     }
 
     private void setupSkipPresetChip(View parent, int chipId, int count) {
@@ -1423,6 +1470,4 @@ public class AttendanceCalculatorFragment extends Fragment {
                 .setNegativeButton("Cancel", null)
                 .show();
     }
-
-
 }

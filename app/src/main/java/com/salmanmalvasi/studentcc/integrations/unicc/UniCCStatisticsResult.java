@@ -2,7 +2,7 @@ package com.salmanmalvasi.studentcc.integrations.unicc;
 
 /** A displayable fetch outcome. Failures never interrupt StudentCC's own marks loading. */
 public final class UniCCStatisticsResult {
-    public enum Status { AVAILABLE, NO_DATA, UNAVAILABLE, INVALID_REQUEST }
+    public enum Status { AVAILABLE, NO_DATA, UNAVAILABLE, INVALID_REQUEST, SHARING_REQUIRED }
     public enum Source { NETWORK, CACHE, STALE_CACHE, NONE }
 
     public final Status status;

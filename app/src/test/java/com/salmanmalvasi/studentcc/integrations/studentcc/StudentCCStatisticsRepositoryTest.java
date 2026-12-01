@@ -62,6 +62,15 @@ public class StudentCCStatisticsRepositoryTest {
         assertEquals(1, server.getRequestCount());
     }
 
+    @Test public void stoppingSharingLocksPreviouslyCachedStatistics() {
+        server.enqueue(new MockResponse().setBody(payload(1, 42.35)));
+        assertTrue(fetch(false).hasStatistics());
+        repository = new StudentCCStatisticsRepository(client, cache, now::get, () -> "");
+        assertEquals(StudentCCStatisticsResult.Status.SHARING_REQUIRED, fetch(false).status);
+        assertEquals(StudentCCStatisticsResult.Status.SHARING_REQUIRED, fetch(true).status);
+        assertEquals(1, server.getRequestCount());
+    }
+
     @Test public void internalAndFinalPoolsNeverReuseEachOthersCachedValues() {
         StudentCCClassScope finalScope = new StudentCCClassScope(SCOPE.campus, SCOPE.semesterId, SCOPE.classId, 100);
         server.enqueue(new MockResponse().setBody(payload(1, 47.75)));

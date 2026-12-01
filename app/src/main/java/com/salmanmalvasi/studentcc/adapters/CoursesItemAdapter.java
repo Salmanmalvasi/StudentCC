@@ -41,8 +41,18 @@ public class CoursesItemAdapter extends RecyclerView.Adapter<CoursesItemAdapter.
 
     List<Course.AllData> course;
     Set<String> courseTypes;
+    private final com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay simulation;
 
     public CoursesItemAdapter(List<Course.AllData> course) {
+        this(course, com.salmanmalvasi.studentcc.planning.AttendanceSimulation.empty());
+    }
+
+    public CoursesItemAdapter(
+            List<Course.AllData> course,
+            com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay simulation) {
+        this.simulation = simulation != null
+                ? simulation
+                : com.salmanmalvasi.studentcc.planning.AttendanceSimulation.empty();
         Map<String, Course.AllData> courseMap = new HashMap<>();
         this.courseTypes = new ArraySet<>();
 
@@ -97,7 +107,7 @@ public class CoursesItemAdapter extends RecyclerView.Adapter<CoursesItemAdapter.
                     this.courseTypes.contains("project")
             );
         } else {
-            holder.setCourseItem(this.course.get(position - 1));
+            holder.setCourseItem(this.course.get(position - 1), this.simulation);
         }
     }
 
@@ -156,7 +166,9 @@ public class CoursesItemAdapter extends RecyclerView.Adapter<CoursesItemAdapter.
             }
         }
 
-        public void setCourseItem(Course.AllData courseItem) {
+        public void setCourseItem(
+                Course.AllData courseItem,
+                com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay simulation) {
             TextView faculty = this.courseItem.findViewById(R.id.text_view_faculty);
             TextView venue = this.courseItem.findViewById(R.id.text_view_venue);
             TextView attendanceText = this.courseItem.findViewById(R.id.text_view_attendance);
@@ -192,8 +204,22 @@ public class CoursesItemAdapter extends RecyclerView.Adapter<CoursesItemAdapter.
 
             attendanceText.setText(new DecimalFormat("#'%'").format(courseItem.attendancePercentage));
             attendanceProgress.setProgress(courseItem.attendancePercentage);
+            int simMissed = (simulation != null && courseItem.courseId != null)
+                    ? simulation.missedForCourse(courseItem.courseId)
+                    : 0;
+            final int displayAttended = courseItem.attendanceAttended != null ? courseItem.attendanceAttended : 0;
+            final int officialTotal = courseItem.attendanceTotal != null ? courseItem.attendanceTotal : 0;
+            final int displayTotal = officialTotal + simMissed;
+            final int displayPct = (simMissed > 0 && displayTotal > 0)
+                    ? (int) Math.round(com.salmanmalvasi.studentcc.planning.AttendanceEngine.percentage(displayAttended, displayTotal))
+                    : courseItem.attendancePercentage;
 
-            if (SettingsRepository.getCGPA(this.courseItem.getContext()) < 9 && courseItem.attendancePercentage < 75) {
+            attendanceText.setText(simMissed > 0
+                    ? String.format(Locale.ENGLISH, "%d%%*", displayPct)
+                    : new DecimalFormat("#'%'").format(displayPct));
+            attendanceProgress.setProgress(displayPct);
+
+            if (SettingsRepository.getCGPA(this.courseItem.getContext()) < 9 && displayPct < 75) {
                 attendanceProgress.setSecondaryProgress(75);
             }
 
@@ -201,9 +227,11 @@ public class CoursesItemAdapter extends RecyclerView.Adapter<CoursesItemAdapter.
                 TextView attendanceText1 = (TextView) view;
 
                 if (attendanceText1.getText().toString().contains("%")) {
-                    attendanceText1.setText(String.format(Locale.ENGLISH, "%d/%d", courseItem.attendanceAttended, courseItem.attendanceTotal));
+                    attendanceText1.setText(String.format(Locale.ENGLISH, "%d/%d", displayAttended, displayTotal));
                 } else {
-                    attendanceText1.setText(String.format(Locale.ENGLISH, "%d%%", courseItem.attendancePercentage));
+                    attendanceText1.setText(simMissed > 0
+                            ? String.format(Locale.ENGLISH, "%d%%*", displayPct)
+                            : String.format(Locale.ENGLISH, "%d%%", displayPct));
                 }
             });
         }

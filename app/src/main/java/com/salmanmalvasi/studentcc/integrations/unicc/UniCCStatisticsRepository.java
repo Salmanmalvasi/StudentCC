@@ -5,6 +5,9 @@ import android.content.Context;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import com.salmanmalvasi.studentcc.integrations.studentcc.ClassStatisticsAccess;
+import com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager;
 
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
@@ -22,6 +25,7 @@ public final class UniCCStatisticsRepository {
     private final Clock clock;
     private final long freshTtlMillis;
     private final Map<String, Flight> inFlight = new HashMap<>();
+    private final Supplier<String> accessAccount;
 
     private static final class Flight { Single<UniCCStatisticsResult> request; }
 
@@ -33,24 +37,50 @@ public final class UniCCStatisticsRepository {
                     instance = new UniCCStatisticsRepository(new UniCCStatisticsClient(),
                             new SharedPreferencesUniCCStatisticsCache(application.getSharedPreferences(
                                     "unicc_class_statistics_v1", Context.MODE_PRIVATE)),
-                            System::currentTimeMillis, FRESH_TTL_MILLIS);
+                            System::currentTimeMillis, FRESH_TTL_MILLIS,
+                            () -> StudentCCSharingManager.getInstance(application).statisticsAccessAccount());
                 }
             }
         }
         return instance;
     }
 
+    public static void resetInstance() {
+        synchronized (UniCCStatisticsRepository.class) {
+            if (instance != null) {
+                synchronized (instance.inFlight) {
+                    instance.inFlight.clear();
+                }
+                instance = null;
+            }
+        }
+    }
+
     UniCCStatisticsRepository(UniCCStatisticsClient client, UniCCStatisticsCache cache,
                               Clock clock, long freshTtlMillis) {
+        this(client, cache, clock, freshTtlMillis, () -> "injected-account");
+    }
+
+    UniCCStatisticsRepository(UniCCStatisticsClient client, UniCCStatisticsCache cache,
+                              Clock clock, long freshTtlMillis, Supplier<String> accessAccount) {
         this.client = client;
         this.cache = cache;
         this.clock = clock;
         this.freshTtlMillis = freshTtlMillis;
+        this.accessAccount = accessAccount;
     }
 
     /** Lazy, cancellable fetch. Observe on Android's main thread before updating views. */
     public Single<UniCCStatisticsResult> getStatistics(String classId, String semesterId,
                                                       boolean forceRefresh) {
+        return ClassStatisticsAccess.guard(accessAccount,
+                () -> getAvailableStatistics(classId, semesterId, forceRefresh),
+                () -> UniCCStatisticsResult.unavailable(UniCCStatisticsResult.Status.SHARING_REQUIRED,
+                        "Enable data sharing in Profile to view class averages and statistics."));
+    }
+
+    private Single<UniCCStatisticsResult> getAvailableStatistics(String classId, String semesterId,
+                                                                boolean forceRefresh) {
         return Single.defer(() -> {
             String normalizedClassId = classId == null ? "" : classId.trim();
             String normalizedSemesterId = semesterId == null ? "" : semesterId.trim();

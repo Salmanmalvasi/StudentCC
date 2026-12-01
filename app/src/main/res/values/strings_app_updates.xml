@@ -2,6 +2,24 @@
 <resources>
     <string name="update_download_failed">The update could not be downloaded. Try again when you are online.</string>
     <string name="update_invalid_apk">This download is not a valid newer StudentCC update. Please download the latest release again.</string>
+    <string name="update_incompatible_signature">This update does not match your installed signing certificate and cannot install over this version.</string>
     <string name="update_allow_install">Allow StudentCC to install updates, then return to StudentCC to continue.</string>
     <string name="update_install_failed">The update is downloaded. Tap Update again to open the Android installer.</string>
+    <string name="mandatory_update_title">Update Required</string>
+    <string name="mandatory_update_message">A required StudentCC update (&lt;b>%s&lt;/b>) is needed to continue using the app. Update now to install the latest version.</string>
+    <string name="mandatory_update_offline_message">A required StudentCC update is needed to continue using the app. Connect to the internet and tap Retry Update.</string>
+    <string name="update_now">Update Now</string>
+    <string name="retry_update">Retry Update</string>
+    <string name="install_update">Install Update</string>
+    <string name="update_checking_status">Checking latest GitHub release…</string>
+    <string name="update_downloading_status">Downloading verified update…</string>
+    <string name="update_verifying_status">Verifying APK checksum and signature…</string>
+    <string name="update_ready_status">Update verified. Confirm installation in Android to continue.</string>
+    <string name="update_network_error_status">Unable to reach GitHub right now. Check your connection and tap Retry Update.</string>
+    <string name="update_already_up_to_date">StudentCC is already up to date.</string>
+    <string name="notification_permission_rationale_title">Stay informed with notifications</string>
+    <string name="notification_permission_rationale_message">StudentCC sends timely class and exam reminders plus alerts when a new app update is published on GitHub. You can change this anytime in Profile → Notifications.</string>
+    <string name="notification_permission_allow">Allow</string>
+    <string name="notification_permission_not_now">Not now</string>
+    <string name="notification_permission_denied_fallback">Notifications are off. In-app update alerts still work, and you can enable notifications anytime in Profile → Notifications.</string>
 </resources>

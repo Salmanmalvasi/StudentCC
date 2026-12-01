@@ -63,14 +63,13 @@ import com.salmanmalvasi.studentcc.fragments.PerformanceFragment;
 import com.salmanmalvasi.studentcc.fragments.GPACalculatorFragment;
 import com.salmanmalvasi.studentcc.fragments.HostelInfoFragment;
 import com.salmanmalvasi.studentcc.fragments.ProfileFragment;
-import com.salmanmalvasi.studentcc.fragments.dialogs.UpdateDialogFragment;
 import com.salmanmalvasi.studentcc.helpers.AppDatabase;
 import com.salmanmalvasi.studentcc.helpers.FirebaseMessagingHelper;
 import com.salmanmalvasi.studentcc.helpers.FirebaseCrashlyticsHelper;
 import com.salmanmalvasi.studentcc.helpers.FirebaseConfigHelper;
 import com.salmanmalvasi.studentcc.helpers.SettingsRepository;
+import com.salmanmalvasi.studentcc.helpers.AppUpdateCoordinator;
 import com.salmanmalvasi.studentcc.helpers.ApkUpdateManager;
-import com.salmanmalvasi.studentcc.helpers.GitHubReleaseMetadata;
 import com.salmanmalvasi.studentcc.helpers.SpotlightDefaults;
 import com.salmanmalvasi.studentcc.helpers.ThemeManager;
 import com.salmanmalvasi.studentcc.helpers.VTOPHelper;
@@ -82,12 +81,9 @@ public class MainActivity extends AppCompatActivity {
     CompositeDisposable compositeDisposable = new CompositeDisposable();
     VTOPHelper vtopHelper;
     private boolean classTimeMonitorStarted = false;
-    private static final String UPDATE_DIALOG_TAG = "github_release_update";
-    private static final long UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000L;
-    private long lastUpdateCheckElapsed = -UPDATE_CHECK_INTERVAL_MS;
-    private boolean updateCheckRunning;
-    private String promptedRelease = "";
-    private JSONObject pendingRelease;
+    private final AppUpdateCoordinator.SessionState updateSession = new AppUpdateCoordinator.SessionState();
+    private boolean pendingUpdateFromNotification = false;
+    private boolean notificationPromptChecked = false;
     private final BroadcastReceiver updateDownloadReceiver = ApkUpdateManager.receiver(this);
 
     static final String HOME_FRAGMENT_TAG = "HOME_FRAGMENT_TAG";
@@ -101,7 +97,11 @@ public class MainActivity extends AppCompatActivity {
                 if (isGranted) {
                     Toast.makeText(this, R.string.notification_permission_granted, Toast.LENGTH_SHORT).show();
                 } else {
-                    Toast.makeText(this, R.string.notification_permission_denied, Toast.LENGTH_SHORT).show();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                            && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                        SettingsRepository.recordNotificationPermissionPrompt(this, true);
+                    }
+                    Toast.makeText(this, R.string.notification_permission_denied_fallback, Toast.LENGTH_LONG).show();
                 }
             });
 
@@ -297,9 +297,10 @@ public class MainActivity extends AppCompatActivity {
 
     private void signOut() {
         FirebaseAnalyticsHelper.trackLogout(this);
-        com.salmanmalvasi.studentcc.sync.DataFreshnessManager.getInstance().invalidateAll(this);
         SettingsRepository.signOut(this);
-        this.startActivity(new Intent(this, LoginActivity.class));
+        Intent loginIntent = new Intent(this, LoginActivity.class);
+        loginIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        this.startActivity(loginIntent);
         this.finish();
     }
 
@@ -488,11 +489,9 @@ public class MainActivity extends AppCompatActivity {
 
         this.getUnreadCount();
 
-        // Request notification permission (Android 13+)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (!SettingsRepository.hasNotificationPermission(this)) {
-                requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
-            }
+        if (FirebaseMessagingHelper.shouldOpenAppUpdateFromIntent(getIntent())) {
+            pendingUpdateFromNotification = true;
+            FirebaseMessagingHelper.clearAppUpdateExtras(getIntent());
         }
 
         // Check student type and hide hostel info tab if day scholar
@@ -501,9 +500,6 @@ public class MainActivity extends AppCompatActivity {
         // Schedule random nightly background sync between 12:00 AM and 1:00 AM
         com.salmanmalvasi.studentcc.workers.NightlySyncScheduler.schedule(this);
 
-        // Test in-app messaging with a custom event (for debugging)
-        testInAppMessaging();
-
         // Add device as test device for Firebase In-App Messaging
         addAsTestDevice();
 
@@ -511,6 +507,11 @@ public class MainActivity extends AppCompatActivity {
         initializeInAppMessaging();
 
         this.bottomNavigationView.setOnItemSelectedListener(item -> {
+            getSupportFragmentManager().executePendingTransactions();
+            if (getSupportFragmentManager().getBackStackEntryCount() > 0) {
+                getSupportFragmentManager().popBackStackImmediate(
+                        null, androidx.fragment.app.FragmentManager.POP_BACK_STACK_INCLUSIVE);
+            }
             Fragment selectedFragment;
             String selectedFragmentTag;
 
@@ -533,8 +534,10 @@ public class MainActivity extends AppCompatActivity {
             } else if (item.getItemId() == R.id.item_hostel_info) {
                 FirebaseAnalyticsHelper.trackTabSwitch(this, "Hostel Info");
                 // Check if user is day scholar - if so, redirect to home
-                SharedPreferences encryptedSharedPreferences = getSharedPreferences("encrypted_prefs", MODE_PRIVATE);
-                String studentType = encryptedSharedPreferences.getString("student_type", "");
+                SharedPreferences encryptedSharedPreferences = SettingsRepository.getEncryptedSharedPreferences(this);
+                String studentType = encryptedSharedPreferences != null
+                        ? encryptedSharedPreferences.getString("student_type", "")
+                        : "";
 
                 if ("day_scholar".equals(studentType)) {
                     // Redirect to home if day scholar tries to access hostel info
@@ -648,42 +651,71 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        checkForAppUpdate(true);
+        boolean openedFromUpdateNotification = pendingUpdateFromNotification;
+        pendingUpdateFromNotification = false;
+        checkForAppUpdate(true, openedFromUpdateNotification, openedFromUpdateNotification);
     }
 
     private void checkForAppUpdate(boolean remindSync) {
-        long elapsed = android.os.SystemClock.elapsedRealtime();
-        if (updateCheckRunning || elapsed - lastUpdateCheckElapsed < UPDATE_CHECK_INTERVAL_MS) return;
-        updateCheckRunning = true;
-        lastUpdateCheckElapsed = elapsed;
-        compositeDisposable.add(SettingsRepository.fetchAboutJson(true).subscribe(about -> {
-            updateCheckRunning = false;
-            pendingRelease = about;
-            boolean newer = showAvailableUpdate();
-            if (!newer && remindSync && !isFinishing() && !isDestroyed()
-                    && getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
-                    && SettingsRepository.isRefreshRequired(this)) {
-                new MaterialAlertDialogBuilder(this).setMessage(R.string.sync_message)
-                        .setNegativeButton(R.string.cancel, (dialog, which) -> dialog.dismiss())
-                        .setPositiveButton(R.string.sync, (dialog, which) -> syncData())
-                        .setTitle(R.string.sync_title).show();
-            }
-        }, error -> updateCheckRunning = false));
+        checkForAppUpdate(remindSync, false, false);
+    }
+
+    private void checkForAppUpdate(boolean remindSync, boolean forceRefresh, boolean fromNotification) {
+        AppUpdateCoordinator.checkForUpdate(
+                this,
+                compositeDisposable,
+                updateSession,
+                forceRefresh,
+                fromNotification,
+                (updateActive, mandatory) -> {
+                    if (!mandatory && !updateActive && remindSync && !isFinishing() && !isDestroyed()
+                            && getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                            && SettingsRepository.isRefreshRequired(this)) {
+                        new MaterialAlertDialogBuilder(this).setMessage(R.string.sync_message)
+                                .setNegativeButton(R.string.cancel, (dialog, which) -> dialog.dismiss())
+                                .setPositiveButton(R.string.sync, (dialog, which) -> syncData())
+                                .setTitle(R.string.sync_title).show();
+                    }
+                    if (!mandatory) {
+                        maybeRequestNotificationPermission();
+                    }
+                }
+        );
     }
 
     private boolean showAvailableUpdate() {
-        if (pendingRelease == null || !GitHubReleaseMetadata.isNewer(pendingRelease,
-                BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME)) return false;
-        if (isFinishing() || isDestroyed() || getSupportFragmentManager().isStateSaved()
-                || !getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return true;
-        String release = pendingRelease.optString("tagName", pendingRelease.optString("downloadUrl"));
-        if (!release.equals(promptedRelease) && getSupportFragmentManager().findFragmentByTag(UPDATE_DIALOG_TAG) == null) {
-            promptedRelease = release;
-            UpdateDialogFragment.newInstance(pendingRelease.optString("tagName", pendingRelease.optString("versionName")),
-                    pendingRelease.optString("releaseNotes", ""), pendingRelease.optString("downloadUrl"),
-                    pendingRelease.optString("sha256", "")).show(getSupportFragmentManager(), UPDATE_DIALOG_TAG);
+        return AppUpdateCoordinator.showAvailableUpdate(this, updateSession);
+    }
+
+    private void maybeRequestNotificationPermission() {
+        if (notificationPromptChecked || isFinishing() || isDestroyed()) {
+            return;
         }
-        return true;
+        if (!getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            return;
+        }
+        boolean mandatoryBlocking = AppUpdateCoordinator.isMandatoryBlocking(this, updateSession);
+        if (!SettingsRepository.shouldPromptForNotificationPermission(this, mandatoryBlocking)) {
+            notificationPromptChecked = true;
+            return;
+        }
+        notificationPromptChecked = true;
+        boolean askBefore = SettingsRepository.getUpdateStatePreferences(this)
+                .getInt("notif_permission_prompt_count", 0) > 0;
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.notification_permission_rationale_title)
+                .setMessage(R.string.notification_permission_rationale_message)
+                .setPositiveButton(R.string.notification_permission_allow, (dialog, which) -> {
+                    SettingsRepository.recordNotificationPermissionPrompt(this, false);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
+                    }
+                })
+                .setNegativeButton(R.string.notification_permission_not_now, (dialog, which) -> {
+                    SettingsRepository.recordNotificationPermissionPrompt(this, askBefore);
+                    Toast.makeText(this, R.string.notification_permission_denied_fallback, Toast.LENGTH_LONG).show();
+                })
+                .show();
     }
 
     @Override
@@ -702,12 +734,20 @@ public class MainActivity extends AppCompatActivity {
         ApkUpdateManager.resume(this, false);
         showAvailableUpdate();
         checkForAppUpdate(false);
+        if (!updateSession.updateCheckRunning && updateSession.lastUpdateCheckElapsed >= 0) {
+            maybeRequestNotificationPermission();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (FirebaseMessagingHelper.shouldOpenAppUpdateFromIntent(intent)) {
+            FirebaseMessagingHelper.clearAppUpdateExtras(intent);
+            checkForAppUpdate(false, true, true);
+            return;
+        }
         handleIntentNavigation(intent);
     }
 
@@ -826,22 +866,26 @@ public class MainActivity extends AppCompatActivity {
      */
     private void initializeFirebaseRemoteConfig() {
         try {
-            FirebaseConfigHelper.fetchAndActivate();
+            FirebaseConfigHelper.fetchAndActivate(false, () -> {
+                if (isFinishing() || isDestroyed()) return;
+                // Check for maintenance mode
+                if (FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.MAINTENANCE_MODE)) {
+                    String maintenanceMessage = FirebaseConfigHelper
+                            .getString(FirebaseConfigHelper.Keys.MAINTENANCE_MESSAGE);
+                    showMaintenanceDialog(maintenanceMessage);
+                }
 
-            // Check for maintenance mode
-            if (FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.MAINTENANCE_MODE)) {
-                String maintenanceMessage = FirebaseConfigHelper
-                        .getString(FirebaseConfigHelper.Keys.MAINTENANCE_MESSAGE);
-                showMaintenanceDialog(maintenanceMessage);
-            }
+                // Re-evaluate mandatory update requirements once remote config activates
+                showAvailableUpdate();
 
-            // Log feature flags
-            FirebaseCrashlyticsHelper.log("Remote Config - Features enabled: " +
-                    "Attendance: " + FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.FEATURE_FLAG_ATTENDANCE)
-                    +
-                    ", Marks: " + FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.FEATURE_FLAG_MARKS) +
-                    ", Timetable: "
-                    + FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.FEATURE_FLAG_TIMETABLE));
+                // Log feature flags
+                FirebaseCrashlyticsHelper.log("Remote Config - Features enabled: " +
+                        "Attendance: " + FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.FEATURE_FLAG_ATTENDANCE)
+                        +
+                        ", Marks: " + FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.FEATURE_FLAG_MARKS) +
+                        ", Timetable: "
+                        + FirebaseConfigHelper.getBoolean(FirebaseConfigHelper.Keys.FEATURE_FLAG_TIMETABLE));
+            });
 
             android.util.Log.d("MainActivity", "Firebase Remote Config initialized");
         } catch (Exception e) {

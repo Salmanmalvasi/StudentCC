@@ -109,8 +109,20 @@ public class QuickSyncService extends Service {
             }
 
             String csrf = prefs.getString("last_csrf", "");
-            String authId = prefs.getString("username", "");
-            String semesterId = prefs.getString("semesterID", "");
+            String authId = SettingsRepository.getAuthorizedUsername(getApplicationContext());
+            if (authId == null || authId.isEmpty()) {
+                authId = prefs.getString("username", "");
+            }
+            String selectedSemester = prefs.getString("semester", "");
+            String semesterId = com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSemesterResolver.resolve(
+                    selectedSemester,
+                    prefs.getString("semestersMapJson", ""),
+                    prefs.getString("semesterID", prefs.getString("semesterSubId", "")));
+            if ((semesterId == null || semesterId.isEmpty())
+                    && (selectedSemester == null || selectedSemester.trim().isEmpty())
+                    && authId.equals(prefs.getString("last_vtop_semester_owner", ""))) {
+                semesterId = prefs.getString("last_vtop_semester_id", "");
+            }
 
             // Also try the semester map to pick the first (current) semester if semesterID is blank
             if (semesterId == null || semesterId.isEmpty()) {
@@ -199,6 +211,9 @@ public class QuickSyncService extends Service {
     }
 
     private void finishSuccess() {
+        getApplicationContext().sendBroadcast(new Intent("DATA_UPDATED").setPackage(getPackageName()));
+        getApplicationContext().sendBroadcast(new Intent("OD_COUNT_UPDATED").setPackage(getPackageName()));
+        com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(getApplicationContext());
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         main.post(() -> {
             if (callback != null) callback.onComplete();

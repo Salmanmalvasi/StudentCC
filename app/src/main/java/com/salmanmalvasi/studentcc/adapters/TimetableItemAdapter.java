@@ -74,6 +74,8 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
         public String courseTitle;
         public String venue;
         public Integer attendancePercentage;
+        public Integer simulatedAttendancePercentage;
+        public int simulatedMissedUnits;
         public List<Integer> slotIds; // For combined items
 
         public CombinedTimetableItem(Timetable.AllData original) {
@@ -85,6 +87,8 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
             this.courseTitle = original.courseTitle;
             this.venue = original.venue;
             this.attendancePercentage = original.attendancePercentage;
+            this.simulatedAttendancePercentage = original.simulatedAttendancePercentage;
+            this.simulatedMissedUnits = original.simulatedMissedUnits;
             this.slotIds = new ArrayList<>();
             this.slotIds.add(original.slotId);
         }
@@ -233,16 +237,27 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                 }
             }
 
-            setTimings(timetableItem.startTime, timetableItem.endTime, status);
+            boolean simulated = timetableItem.simulatedMissedUnits > 0
+                    && timetableItem.simulatedAttendancePercentage != null;
+            setTimings(timetableItem.startTime, timetableItem.endTime, status, "");
+            bindSimulatedAttendance(timetableItem, simulated);
 
-            float cgpa = SettingsRepository.getCGPA(this.timetableItem.getContext());
-            if (cgpa < 9 && timetableItem.attendancePercentage != null && timetableItem.attendancePercentage < 75) {
-                ImageView endDrawable = this.timetableItem.findViewById(R.id.image_view_failed_attendance);
+            Integer effectivePct = timetableItem.simulatedAttendancePercentage != null
+                    ? timetableItem.simulatedAttendancePercentage
+                    : timetableItem.attendancePercentage;
+            ImageView endDrawable = this.timetableItem.findViewById(R.id.image_view_failed_attendance);
+            if (effectivePct != null && effectivePct < 75) {
                 endDrawable.setImageDrawable(
                         ContextCompat.getDrawable(this.timetableItem.getContext(), R.drawable.ic_feedback));
                 DrawableCompat.setTint(
                         DrawableCompat.wrap(endDrawable.getDrawable()),
                         MaterialColors.getColor(endDrawable, R.attr.colorError));
+            } else {
+                endDrawable.setImageDrawable(
+                        ContextCompat.getDrawable(this.timetableItem.getContext(), R.drawable.ic_chevron_right));
+                DrawableCompat.setTint(
+                        DrawableCompat.wrap(endDrawable.getDrawable()),
+                        MaterialColors.getColor(endDrawable, R.attr.colorOnSurfaceVariant));
             }
             this.classProgress.setOnClickListener(view -> this.onClick(timetableItem.slotId));
         }
@@ -258,17 +273,22 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
             AppDatabase appDatabase = AppDatabase.getInstance(context.getApplicationContext());
             CoursesDao coursesDao = appDatabase.coursesDao();
 
-            coursesDao
-                    .getCourse(slotId)
-                    .subscribeOn(Schedulers.single())
+            io.reactivex.rxjava3.core.Single.zip(
+                    coursesDao.getCourseBySlotId(slotId),
+                    io.reactivex.rxjava3.core.Single.fromCallable(() ->
+                            com.salmanmalvasi.studentcc.planning.AttendanceSimulation.load(context.getApplicationContext())),
+                    android.util.Pair::new)
+                    .subscribeOn(Schedulers.io())
                     .observeOn(AndroidSchedulers.mainThread())
-                    .subscribe(new SingleObserver<Course.AllData>() {
+                    .subscribe(new SingleObserver<android.util.Pair<Course.AllData, com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay>>() {
                         @Override
                         public void onSubscribe(@io.reactivex.rxjava3.annotations.NonNull Disposable d) {
                         }
 
                         @Override
-                        public void onSuccess(@io.reactivex.rxjava3.annotations.NonNull Course.AllData course) {
+                        public void onSuccess(@io.reactivex.rxjava3.annotations.NonNull android.util.Pair<Course.AllData, com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay> result) {
+                            Course.AllData course = result.first;
+                            com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay simulation = result.second;
                             TextView courseTitle = bottomSheetLayout.findViewById(R.id.text_view_course_title);
                             TextView courseCode = bottomSheetLayout.findViewById(R.id.text_view_course_code);
                             TextView faculty = bottomSheetLayout.findViewById(R.id.text_view_faculty);
@@ -303,6 +323,21 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                             } else {
                                 attendanceText.setText(new DecimalFormat("#'%'").format(course.attendancePercentage));
                                 attendanceProgress.setProgress(course.attendancePercentage);
+                                int simMissed = (simulation != null && course.courseId != null)
+                                        ? simulation.missedForCourse(course.courseId)
+                                        : 0;
+                                final int displayAttended = course.attendanceAttended != null ? course.attendanceAttended : 0;
+                                final int officialTotal = course.attendanceTotal != null ? course.attendanceTotal : 0;
+                                final int displayTotal = officialTotal + simMissed;
+                                final int displayPct = (simMissed > 0 && displayTotal > 0)
+                                        ? (int) Math.round(com.salmanmalvasi.studentcc.planning.AttendanceEngine
+                                                .percentage(displayAttended, displayTotal))
+                                        : course.attendancePercentage;
+
+                                attendanceText.setText(simMissed > 0
+                                        ? String.format(Locale.ENGLISH, "%d%%*", displayPct)
+                                        : new DecimalFormat("#'%'").format(displayPct));
+                                attendanceProgress.setProgress(displayPct);
 
                                 // Add click listener to toggle between percentage and attended/total format
                                 attendanceText.setOnClickListener(view -> {
@@ -311,14 +346,15 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                                     if (attendanceText1.getText().toString().contains("%")) {
                                         // Switch to attended/total format
                                         attendanceText1.setText(String.format(Locale.ENGLISH, "%d/%d",
-                                                course.attendanceAttended, course.attendanceTotal));
+                                                displayAttended, displayTotal));
                                         // Add visual feedback
                                         attendanceText1.setAlpha(0.7f);
                                         attendanceText1.postDelayed(() -> attendanceText1.setAlpha(1.0f), 150);
                                     } else {
                                         // Switch back to percentage format
-                                        attendanceText1
-                                                .setText(new DecimalFormat("#'%'").format(course.attendancePercentage));
+                                        attendanceText1.setText(simMissed > 0
+                                                ? String.format(Locale.ENGLISH, "%d%%*", displayPct)
+                                                : new DecimalFormat("#'%'").format(displayPct));
                                         // Add visual feedback
                                         attendanceText1.setAlpha(0.7f);
                                         attendanceText1.postDelayed(() -> attendanceText1.setAlpha(1.0f), 150);
@@ -341,49 +377,46 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                                 // x = (75 * total - 100 * attended) / 25
                                 // negativeExcess = ceil(x) <-- requires these many extra classes
                                 //
-                                if (SettingsRepository.getCGPA(timetableItem.getContext()) < 9) {
-                                    double attendanceExcess = 100 * course.attendanceAttended
-                                            - 75 * course.attendanceTotal;
-
-                                    if (course.attendancePercentage < 75) {
-                                        // We use floor() instead of ceil() here because the argument is negative
-                                        attendanceExcess = Math.floor(attendanceExcess / 25);
+                                if (course.attendanceAttended != null && course.attendanceTotal != null
+                                        && displayTotal > 0) {
+                                    boolean atTarget = com.salmanmalvasi.studentcc.planning.AttendanceEngine.atLeast(
+                                            displayAttended, displayTotal, 75.0);
+                                    if (!atTarget) {
                                         attendanceProgress.setSecondaryProgress(75);
-                                    } else {
-                                        attendanceExcess = Math.floor(attendanceExcess / 75);
                                     }
 
+                                    String simPrefix = simMissed > 0
+                                            ? String.format(Locale.ENGLISH, "Sim (-%d · was %d%%): ", simMissed, course.attendancePercentage)
+                                            : "";
                                     attendanceExcessText.setVisibility(View.VISIBLE);
-
-                                    // Format the text in a compact bubble-friendly way
-                                    String excessText;
-                                    int absValue = Math.abs((int) attendanceExcess);
-                                    if (attendanceExcess > 0) {
-                                        excessText = "You can skip " + absValue + " more";
-                                    } else if (attendanceExcess < 0) {
-                                        excessText = "You need to attend " + absValue + " more";
+                                    if (atTarget) {
+                                        long skip = com.salmanmalvasi.studentcc.planning.AttendanceEngine
+                                                .algebraicSkipCapacity(
+                                                        displayAttended, displayTotal, 75.0);
+                                        String msg = skip > 0
+                                                ? "You can skip " + skip + " more"
+                                                : "On edge (75%)";
+                                        attendanceExcessText.setText(simPrefix + msg);
+                                        if (skip == 0) {
+                                            attendanceExcessText.setTextColor(
+                                                    MaterialColors.getColor(attendanceExcessText,
+                                                            R.attr.colorSecondary));
+                                        }
                                     } else {
-                                        excessText = "Perfect 75%";
-                                    }
-
-                                    attendanceExcessText.setText(excessText);
-
-                                    if (attendanceExcess < 0) {
+                                        long needed = com.salmanmalvasi.studentcc.planning.AttendanceEngine
+                                                .requiredAttendance(
+                                                        displayAttended, displayTotal, 75.0);
+                                        String msg = needed >= 0
+                                                ? "You need to attend " + needed + " more"
+                                                : "Cannot reach 75%";
+                                        attendanceExcessText.setText(simPrefix + msg);
                                         attendanceExcessText.setTextColor(
                                                 MaterialColors.getColor(attendanceExcessText, R.attr.colorError));
-                                    } else if (attendanceExcess == 0) {
-                                        attendanceExcessText.setTextColor(
-                                                MaterialColors.getColor(attendanceExcessText, R.attr.colorSecondary));
                                     }
                                 } else {
-                                    attendanceExcessText.setVisibility(View.VISIBLE);
-                                    attendanceExcessText.setText("9+ CGPA • 75% Rule Exempt");
-                                    attendanceExcessText.setTextColor(
-                                            MaterialColors.getColor(attendanceExcessText, R.attr.colorPrimary));
+                                    attendanceExcessText.setVisibility(View.GONE);
                                 }
                             }
-
-
 
                             // Set up detailed attendance button
                             Button btnDetailedAttendance = bottomSheetLayout.findViewById(R.id.btn_detailed_attendance);
@@ -415,13 +448,48 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                     });
         }
 
+        private void bindSimulatedAttendance(CombinedTimetableItem timetableItem, boolean simulated) {
+            View badge = this.timetableItem.findViewById(R.id.layout_schedule_attendance);
+            TextView percentage = this.timetableItem.findViewById(R.id.text_view_schedule_attendance);
+            TextView caption = this.timetableItem.findViewById(R.id.text_view_schedule_attendance_caption);
+            if (badge == null || percentage == null || caption == null) {
+                return;
+            }
+            if (!(this.timetableItem instanceof com.google.android.material.card.MaterialCardView)) {
+                badge.setVisibility(View.GONE);
+                return;
+            }
+            com.google.android.material.card.MaterialCardView card =
+                    (com.google.android.material.card.MaterialCardView) this.timetableItem;
+            if (!simulated) {
+                badge.setVisibility(View.GONE);
+                card.setStrokeColor(MaterialColors.getColor(card, com.google.android.material.R.attr.colorOutlineVariant));
+                return;
+            }
+            int simulatedPct = timetableItem.simulatedAttendancePercentage;
+            int color = simulatedPct < 75
+                    ? MaterialColors.getColor(card, com.google.android.material.R.attr.colorError)
+                    : MaterialColors.getColor(card, com.google.android.material.R.attr.colorPrimary);
+            percentage.setText(simulatedPct + "%");
+            percentage.setTextColor(color);
+            String official = timetableItem.attendancePercentage != null
+                    ? "was " + timetableItem.attendancePercentage + "%"
+                    : "simulated";
+            caption.setText("sim · -" + timetableItem.simulatedMissedUnits + " · " + official);
+            caption.setTextColor(color);
+            badge.setVisibility(View.VISIBLE);
+            card.setStrokeColor(color);
+        }
+
         @SuppressLint("SetTextI18n")
-        private void setTimings(String startTime, String endTime, int status) {
+        private void setTimings(String startTime, String endTime, int status, String simSuffix) {
             try {
+                String suffix = simSuffix == null ? "" : simSuffix;
                 ((TextView) this.timetableItem.findViewById(R.id.text_view_timings)).setText(
                         SettingsRepository.getSystemFormattedTime(this.timetableItem.getContext(), startTime) +
                                 " - "
-                                + SettingsRepository.getSystemFormattedTime(this.timetableItem.getContext(), endTime));
+                                + SettingsRepository.getSystemFormattedTime(this.timetableItem.getContext(), endTime)
+                                + suffix);
             } catch (Exception ignored) {
             }
 

@@ -43,3 +43,8 @@ UniCC-main/
 
 # Exclude raw faculty data (sensitive data)
 app/src/main/assets/fac_det.txt
+
+# Local backend code and environment files
+/server/
+/backend/
+!.env.example

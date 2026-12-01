@@ -5,6 +5,7 @@ import com.salmanmalvasi.studentcc.models.Course;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 
@@ -18,17 +19,31 @@ public final class StudentCCStatisticsRepository {
     private final Map<String, Flight> inFlight = new HashMap<>();
     private final Map<String, Long> versions = new HashMap<>();
     private long clearVersion;
+    private final Supplier<String> accessAccount;
     private static final class Flight { Single<StudentCCStatisticsResult> request; }
     public static StudentCCStatisticsRepository getInstance(Context context) {
         if (instance == null) synchronized (StudentCCStatisticsRepository.class) {
             if (instance == null) instance = new StudentCCStatisticsRepository(new StudentCCStatisticsClient(),
                     new SharedPreferencesStudentCCStatisticsCache(context.getApplicationContext().getSharedPreferences(
-                            "studentcc_class_statistics_v1", Context.MODE_PRIVATE)), System::currentTimeMillis);
+                            "studentcc_class_statistics_v1", Context.MODE_PRIVATE)), System::currentTimeMillis,
+                    () -> StudentCCSharingManager.getInstance(context.getApplicationContext()).statisticsAccessAccount());
         }
         return instance;
     }
     StudentCCStatisticsRepository(StudentCCStatisticsClient client, StudentCCStatisticsCache cache, Clock clock) {
-        this.client = client; this.cache = cache; this.clock = clock;
+        this(client, cache, clock, () -> "injected-account");
+    }
+    StudentCCStatisticsRepository(StudentCCStatisticsClient client, StudentCCStatisticsCache cache, Clock clock,
+                                  Supplier<String> accessAccount) {
+        this.client = client; this.cache = cache; this.clock = clock; this.accessAccount = accessAccount;
+    }
+    public static void resetInstance() {
+        synchronized (StudentCCStatisticsRepository.class) {
+            if (instance != null) {
+                instance.clearCache();
+                instance = null;
+            }
+        }
     }
     public boolean isConfigured() { return client.isConfigured(); }
     StudentCCStatisticsClient client() { return client; }
@@ -38,6 +53,12 @@ public final class StudentCCStatisticsRepository {
                 StudentCCStatisticsResult.Status.INVALID_REQUEST, "Sync StudentCC again to load this class and semester.")); }
     }
     public Single<StudentCCStatisticsResult> getStatistics(StudentCCClassScope scope, boolean forceRefresh) {
+        return ClassStatisticsAccess.guard(accessAccount, () -> getAvailableStatistics(scope, forceRefresh),
+                () -> StudentCCStatisticsResult.unavailable(StudentCCStatisticsResult.Status.SHARING_REQUIRED,
+                        "Enable data sharing in Profile to view class averages and statistics."));
+    }
+
+    private Single<StudentCCStatisticsResult> getAvailableStatistics(StudentCCClassScope scope, boolean forceRefresh) {
         return Single.defer(() -> {
             if (!client.isConfigured()) return Single.just(StudentCCStatisticsResult.unavailable(
                     StudentCCStatisticsResult.Status.NOT_CONFIGURED, "StudentCC class statistics are being prepared."));

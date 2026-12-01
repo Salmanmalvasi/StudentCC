@@ -70,7 +70,8 @@ public class SkipAdvisorFragment extends Fragment {
         }
     };
 
-    // Threshold inputs
+    private float currentOverallThreshold = 85.0f;
+    private float currentCourseThreshold = 75.0f;
     private TextInputEditText overallThresholdInput;
     private TextInputEditText courseThresholdInput;
     private MaterialButton calculateButton;
@@ -92,6 +93,7 @@ public class SkipAdvisorFragment extends Fragment {
         View view = inflater.inflate(R.layout.fragment_skip_advisor, container, false);
 
         // Toolbar back navigation
+        View appBar = view.findViewById(R.id.app_bar);
         MaterialToolbar toolbar = view.findViewById(R.id.toolbar);
         if (toolbar != null) {
             toolbar.setNavigationOnClickListener(v -> {
@@ -100,6 +102,16 @@ public class SkipAdvisorFragment extends Fragment {
                 }
             });
         }
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(view, (v, windowInsets) -> {
+            androidx.core.graphics.Insets insets = windowInsets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                            | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            if (appBar != null) {
+                appBar.setPadding(insets.left, insets.top, insets.right, 0);
+            }
+            return windowInsets;
+        });
+        androidx.core.view.ViewCompat.requestApplyInsets(view);
 
         // Initialize views
         recyclerView = view.findViewById(R.id.skip_recommendations_recycler);
@@ -134,7 +146,7 @@ public class SkipAdvisorFragment extends Fragment {
 
         // Setup RecyclerView
         recyclerView.setLayoutManager(new LinearLayoutManager(getContext()));
-        adapter = new SkipAdapter(recommendations);
+        adapter = new SkipAdapter(recommendations, currentOverallThreshold);
         recyclerView.setAdapter(adapter);
 
         // Setup Calculate button
@@ -194,6 +206,8 @@ public class SkipAdvisorFragment extends Fragment {
     }
 
     private void loadRecommendations(float overallThreshold, float courseThreshold) {
+        currentOverallThreshold = overallThreshold;
+        currentCourseThreshold = courseThreshold;
         loadingIndicator.setVisibility(View.VISIBLE);
         recyclerView.setVisibility(View.GONE);
         emptyStateCard.setVisibility(View.GONE);
@@ -217,6 +231,7 @@ public class SkipAdvisorFragment extends Fragment {
 
                                     recommendations.clear();
                                     recommendations.addAll(recs);
+                                    adapter.setOverallThreshold(overallThreshold);
                                     adapter.notifyDataSetChanged();
 
                                     displaySemesterProjection(projection);
@@ -247,15 +262,21 @@ public class SkipAdvisorFragment extends Fragment {
             cardSemesterProjection.setVisibility(View.VISIBLE);
             textProjectionRemainingClasses.setText(String.valueOf(projection.totalClassesRemaining));
             textProjectionRemainingDays.setText(projection.estimatedDaysRemaining > 0
-                    ? "~" + projection.estimatedDaysRemaining + " teaching days left"
-                    : "Semester concluding soon");
+                    ? projection.estimatedDaysRemaining + " teaching days left"
+                    : projection.isEndPast
+                            ? "Teaching ended (0 days left)"
+                            : !projection.hasKnownEnd ? "Calendar LID unavailable" : "0 teaching days left");
 
             // Display max achievable attendance up to 2 decimal places (no round off)
             textProjectionMaxOverall.setText(String.format(Locale.ENGLISH, "%.2f%%", projection.maxAchievableOverall));
 
             if (projection.estimatedSemesterEnd != null) {
                 SimpleDateFormat endFmt = new SimpleDateFormat("dd MMM yyyy", Locale.ENGLISH);
-                textProjectionSubtitle.setText("Forecast till ~" + endFmt.format(projection.estimatedSemesterEnd));
+                textProjectionSubtitle.setText(projection.isEndPast
+                        ? "Last Instructional Day passed (" + endFmt.format(projection.estimatedSemesterEnd) + ")"
+                        : "Forecast up to LID (" + endFmt.format(projection.estimatedSemesterEnd) + ")");
+            } else {
+                textProjectionSubtitle.setText("Teaching-end date unavailable in synced calendar");
             }
 
             containerCourseForecasts.removeAllViews();
@@ -289,7 +310,8 @@ public class SkipAdvisorFragment extends Fragment {
                     maxTv.setTextSize(12);
                     maxTv.setTypeface(null, android.graphics.Typeface.BOLD);
                     maxTv.setTextColor(ContextCompat.getColor(requireContext(),
-                            cp.maxAchievableAttendance >= 75f ? R.color.attendance_high : R.color.attendance_low));
+                            cp.maxAchievableAttendance >= currentCourseThreshold
+                                    ? R.color.attendance_high : R.color.attendance_low));
                     LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                     maxTv.setLayoutParams(lp3);
 
@@ -317,11 +339,17 @@ public class SkipAdvisorFragment extends Fragment {
     private static class SkipAdapter extends RecyclerView.Adapter<SkipAdapter.ViewHolder> {
 
         private List<SkipRecommendation> recommendations;
+        private double overallThreshold;
         private SimpleDateFormat dateFormat = new SimpleDateFormat("EEEE, MMM dd", Locale.ENGLISH);
         private SimpleDateFormat timeFormat = new SimpleDateFormat("h:mm a", Locale.ENGLISH);
 
-        SkipAdapter(List<SkipRecommendation> recommendations) {
+        SkipAdapter(List<SkipRecommendation> recommendations, double overallThreshold) {
             this.recommendations = recommendations;
+            this.overallThreshold = overallThreshold;
+        }
+
+        void setOverallThreshold(double overallThreshold) {
+            this.overallThreshold = overallThreshold;
         }
 
         @NonNull
@@ -411,7 +439,7 @@ public class SkipAdvisorFragment extends Fragment {
             holder.overallImpact.setText(String.format(Locale.ENGLISH,
                     "Overall: %.1f%% → %.1f%% %s",
                     rec.currentOverall, rec.overallAfterSkip,
-                    rec.overallAfterSkip >= 85 ? "✅" : "❌"));
+                    rec.overallAfterSkip >= overallThreshold ? "✅" : "❌"));
 
             // Subject impacts in expandable section
             holder.subjectImpactsContainer.removeAllViews();

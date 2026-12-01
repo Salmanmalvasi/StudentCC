@@ -1,6 +1,7 @@
 package com.salmanmalvasi.studentcc.adapters;
 
 import android.content.Context;
+import android.util.Pair;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -12,12 +13,14 @@ import androidx.recyclerview.widget.RecyclerView;
 import java.util.List;
 
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers;
+import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.core.SingleObserver;
 import io.reactivex.rxjava3.disposables.Disposable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import com.salmanmalvasi.studentcc.helpers.AppDatabase;
 import com.salmanmalvasi.studentcc.interfaces.CoursesDao;
 import com.salmanmalvasi.studentcc.models.Course;
+import com.salmanmalvasi.studentcc.planning.AttendanceSimulation;
 
 /**
  * ┬─── Courses Hierarchy
@@ -58,18 +61,20 @@ public class CoursesAdapter extends RecyclerView.Adapter<CoursesAdapter.ViewHold
         AppDatabase appDatabase = AppDatabase.getInstance(this.applicationContext);
         CoursesDao coursesDao = appDatabase.coursesDao();
 
-        coursesDao
-                .getCourse(this.courseCodes.get(position))
-                .subscribeOn(Schedulers.single())
+        Single.zip(
+                        coursesDao.getCourse(this.courseCodes.get(position)),
+                        Single.fromCallable(() -> AttendanceSimulation.load(this.applicationContext)),
+                        Pair::new)
+                .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(new SingleObserver<List<Course.AllData>>() {
+                .subscribe(new SingleObserver<Pair<List<Course.AllData>, AttendanceSimulation.Overlay>>() {
                     @Override
                     public void onSubscribe(@io.reactivex.rxjava3.annotations.NonNull Disposable d) {
                     }
 
                     @Override
-                    public void onSuccess(@io.reactivex.rxjava3.annotations.NonNull List<Course.AllData> course) {
-                        courseView.setAdapter(new CoursesItemAdapter(course));
+                    public void onSuccess(@io.reactivex.rxjava3.annotations.NonNull Pair<List<Course.AllData>, AttendanceSimulation.Overlay> result) {
+                        courseView.setAdapter(new CoursesItemAdapter(result.first, result.second));
                     }
 
                     @Override

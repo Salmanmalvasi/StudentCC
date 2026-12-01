@@ -49,46 +49,44 @@ import com.salmanmalvasi.studentcc.models.Spotlight;
 import com.salmanmalvasi.studentcc.models.Staff;
 import com.salmanmalvasi.studentcc.models.Timetable;
 
-@Database(
-        entities = {
-                Assignment.class,
-                Attachment.class,
-                Attendance.class,
-                AttendanceRecord.class,
-                CalendarEvent.class,
-                ClassStats.class,
-                Course.class,
-                CumulativeMark.class,
-                EventHubEvent.class,
-                Exam.class,
-                LaundrySchedule.class,
-                Leave.class,
-                Mark.class,
-                MessExpense.class,
-                MessMenu.class,
-                Receipt.class,
-                SkipRecommendation.class,
-                Slot.class,
-                Spotlight.class,
-                Staff.class,
-                Timetable.class
-        },
-    version = 14,
-        autoMigrations = {
-                @AutoMigration(from = 1, to = 2),
-                @AutoMigration(from = 3, to = 4),
-                @AutoMigration(from = 5, to = 6),
-                @AutoMigration(from = 6, to = 7),
-                @AutoMigration(from = 7, to = 8),
-                @AutoMigration(from = 8, to = 9),
-                @AutoMigration(from = 9, to = 10),
-                @AutoMigration(from = 10, to = 11),
-                @AutoMigration(from = 11, to = 12),
-                @AutoMigration(from = 12, to = 13),
-                @AutoMigration(from = 13, to = 14),
-        }
-)
+@Database(entities = {
+        Assignment.class,
+        Attachment.class,
+        Attendance.class,
+        AttendanceRecord.class,
+        CalendarEvent.class,
+        ClassStats.class,
+        Course.class,
+        CumulativeMark.class,
+        EventHubEvent.class,
+        Exam.class,
+        LaundrySchedule.class,
+        Leave.class,
+        Mark.class,
+        MessExpense.class,
+        MessMenu.class,
+        Receipt.class,
+        SkipRecommendation.class,
+        Slot.class,
+        Spotlight.class,
+        Staff.class,
+        Timetable.class
+}, version = 14, autoMigrations = {
+        @AutoMigration(from = 1, to = 2),
+        @AutoMigration(from = 3, to = 4),
+        @AutoMigration(from = 5, to = 6),
+        @AutoMigration(from = 6, to = 7),
+        @AutoMigration(from = 7, to = 8),
+        @AutoMigration(from = 8, to = 9),
+        @AutoMigration(from = 9, to = 10),
+        @AutoMigration(from = 10, to = 11),
+        @AutoMigration(from = 11, to = 12),
+        @AutoMigration(from = 12, to = 13),
+        @AutoMigration(from = 13, to = 14),
+})
 public abstract class AppDatabase extends RoomDatabase {
+    public abstract com.salmanmalvasi.studentcc.interfaces.AcademicSnapshotDao academicSnapshotDao();
+
     public static AppDatabase instance;
 
     public static synchronized AppDatabase getInstance(Context context) {
@@ -103,14 +101,70 @@ public abstract class AppDatabase extends RoomDatabase {
         return instance;
     }
 
+    public static synchronized AppDatabase peekInstance() {
+        return instance;
+    }
+
     public static synchronized void deleteDatabase(Context context) {
-        if (instance != null) {
-            instance.close();
+        AppDatabase current = instance;
+        if (current != null) {
+            if (current.isOpen()) {
+                java.util.concurrent.ExecutorService wipeExecutor = java.util.concurrent.Executors
+                        .newSingleThreadExecutor();
+                try {
+                    wipeExecutor.submit(() -> {
+                        try {
+                            current.clearAllTables();
+                        } catch (Throwable ignored) {
+                        }
+                    }).get(2, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Throwable ignored) {
+                } finally {
+                    wipeExecutor.shutdownNow();
+                }
+            }
+            try {
+                current.close();
+            } catch (Throwable ignored) {
+            }
         }
 
         instance = null;
+        if (context == null)
+            return;
         context.deleteDatabase("vit_student");
         context.deleteDatabase("vtop"); // Delete the deprecated database (used till < v4.0)
+        deleteSidecars(context.getDatabasePath("vit_student"));
+        deleteSidecars(context.getDatabasePath("vtop"));
+    }
+
+    private static void deleteSidecars(java.io.File dbFile) {
+        if (dbFile == null)
+            return;
+        String base = dbFile.getAbsolutePath();
+        for (String path : new String[] { base, base + "-wal", base + "-shm", base + "-journal" }) {
+            try {
+                java.io.File file = new java.io.File(path);
+                if (file.exists()) {
+                    file.delete();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Clears active semester academic tables off the main thread when switching semesters. */
+    public void clearActiveSemesterAcademicData() {
+        runInTransaction(() -> {
+            attendanceRecordDao().clearAll().blockingAwait();
+            attendanceDao().delete().blockingAwait();
+            timetableDao().deleteAll().blockingAwait();
+            marksDao().deleteMarks().blockingAwait();
+            marksDao().deleteCumulativeMarks().blockingAwait();
+            examsDao().deleteAll().blockingAwait();
+            calendarEventDao().clearAll();
+            coursesDao().deleteAll().blockingAwait();
+        });
     }
 
     public abstract AssignmentsDao assignmentsDao();

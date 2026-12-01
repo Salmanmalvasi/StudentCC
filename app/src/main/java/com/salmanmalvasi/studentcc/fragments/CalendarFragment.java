@@ -54,6 +54,7 @@ public class CalendarFragment extends Fragment {
     private TextView monthTitle;
     private TextView eventsTitle;
     private TextView eventsEmptyText;
+    private com.google.android.material.button.MaterialButton toggleHolidayClassesButton;
 
     private CalendarAdapter calendarAdapter;
     private EventsAdapter eventsAdapter;
@@ -64,12 +65,19 @@ public class CalendarFragment extends Fragment {
     private final List<CalendarEvent> allCalendarEvents = new ArrayList<>();
     private String currentMonth = "";
     private int selectedDay = -1;
+    private boolean showHolidayClasses = false;
+    private com.salmanmalvasi.studentcc.planning.PlannerViewModel.State planningState;
 
     private ActivityResultLauncher<String[]> calendarPermissionLauncher;
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            currentMonth = savedInstanceState.getString("month", "");
+            selectedDay = savedInstanceState.getInt("day", -1);
+            showHolidayClasses = savedInstanceState.getBoolean("showHolidayClasses", false);
+        }
         calendarPermissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.RequestMultiplePermissions(),
                 result -> {
@@ -96,6 +104,15 @@ public class CalendarFragment extends Fragment {
         monthTitle = view.findViewById(R.id.month_title);
         eventsTitle = view.findViewById(R.id.events_title);
         eventsEmptyText = view.findViewById(R.id.events_empty_text);
+        toggleHolidayClassesButton = view.findViewById(R.id.btn_toggle_holiday_classes);
+        if (toggleHolidayClassesButton != null) {
+            toggleHolidayClassesButton.setOnClickListener(v -> {
+                if (selectedDay > 0 && !currentMonth.isEmpty()) {
+                    showHolidayClasses = !showHolidayClasses;
+                    showEventsForDay(currentMonth, selectedDay);
+                }
+            });
+        }
 
         androidx.appcompat.widget.Toolbar toolbar = view.findViewById(R.id.toolbar);
         if (toolbar != null) {
@@ -216,6 +233,7 @@ public class CalendarFragment extends Fragment {
                 if (tab.getPosition() < monthLabels.size()) {
                     currentMonth = monthLabels.get(tab.getPosition());
                     selectedDay = -1;
+                    showHolidayClasses = false;
                     calendarAdapter.setSelectedDay(-1);
                     displayMonth(currentMonth);
                 }
@@ -230,6 +248,7 @@ public class CalendarFragment extends Fragment {
                 if (tab.getPosition() < monthLabels.size()) {
                     currentMonth = monthLabels.get(tab.getPosition());
                     selectedDay = -1;
+                    showHolidayClasses = false;
                     calendarAdapter.setSelectedDay(-1);
                     displayMonth(currentMonth);
                 }
@@ -308,16 +327,24 @@ public class CalendarFragment extends Fragment {
         // Auto-select today if we're in the current month and no day selected yet
         if (selectedDay == -1 && todayDay > 0) {
             selectedDay = todayDay;
-            showEventsForDay(month, todayDay);
         }
         calendarAdapter.setSelectedDay(selectedDay);
-
-        String placeholder = monthEvents.isEmpty() ? getString(R.string.calendar_no_events_month_hint)
-                : getString(R.string.calendar_select_day_hint);
-        updateEventsDisplay(Collections.emptyList(), placeholder);
+        if (selectedDay > 0) {
+            showEventsForDay(month, selectedDay);
+        } else {
+            if (toggleHolidayClassesButton != null) {
+                toggleHolidayClassesButton.setVisibility(View.GONE);
+            }
+            String placeholder = monthEvents.isEmpty() ? getString(R.string.calendar_no_events_month_hint)
+                    : getString(R.string.calendar_select_day_hint);
+            updateEventsDisplay(Collections.emptyList(), placeholder);
+        }
     }
 
     private void showEventsForDay(String month, int day) {
+        if (selectedDay != day || !month.equals(currentMonth)) {
+            showHolidayClasses = false;
+        }
         selectedDay = day;
         calendarAdapter.setSelectedDay(day);
 
@@ -328,7 +355,91 @@ public class CalendarFragment extends Fragment {
                 dayEvents.add(event);
             }
         }
+        java.time.LocalDate actual = selectedDate();
+        boolean showHolidayToggle = false;
+        String holidayToggleLabel = "";
+        if (planningState != null && actual != null) {
+            com.salmanmalvasi.studentcc.planning.ScheduleRepository schedule = planningState.schedule;
+            boolean isHoliday = schedule.isHoliday(actual);
+            List<com.salmanmalvasi.studentcc.planning.ScheduleRepository.Session> scheduledSessions =
+                    isHoliday ? Collections.emptyList() : schedule.onDate(actual);
+            if (isHoliday || scheduledSessions.isEmpty()) {
+                if (isHoliday) {
+                    boolean userOverride = schedule.overrides.followDay.containsKey(actual);
+                    dayEvents.add(overlay(month, day, "Holiday · No instructional classes"
+                            + (userOverride ? " · Your override" : ""), "Schedule"));
+                }
+                int weekdayIndex = actual.getDayOfWeek().getValue() % 7; // Mon=1…Sun=0
+                List<com.salmanmalvasi.studentcc.planning.ScheduleRepository.Session> regularSessions =
+                        schedule.regularWeekday(weekdayIndex, actual);
+                if (!regularSessions.isEmpty()) {
+                    String weekdayName = actual.getDayOfWeek()
+                            .getDisplayName(java.time.format.TextStyle.FULL, Locale.ENGLISH);
+                    showHolidayToggle = true;
+                    holidayToggleLabel = (showHolidayClasses ? "Hide usual " : "View usual ")
+                            + weekdayName + " classes";
+                    if (showHolidayClasses) {
+                        for (com.salmanmalvasi.studentcc.planning.ScheduleRepository.Session session : regularSessions) {
+                            com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component course =
+                                    planningState.snapshot.components.get(session.componentKey);
+                            if (course != null) {
+                                dayEvents.add(overlay(month, day,
+                                        session.start + "–" + session.end + " · " + course.label()
+                                                + " · " + session.units + " units (holiday – not counted)",
+                                        "Usual " + weekdayName + " class"));
+                            }
+                        }
+                    }
+                }
+            }
+            int followed = schedule.dayIndex(actual);
+            if (!isHoliday && followed >= 0 && followed != actual.getDayOfWeek().getValue() % 7) {
+                dayEvents.add(overlay(month, day, "Follows "
+                        + java.time.DayOfWeek.of(followed == 0 ? 7 : followed) + " timetable", "Schedule override"));
+            }
+            for (com.salmanmalvasi.studentcc.planning.ScheduleRepository.Session session : scheduledSessions) {
+                com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component course =
+                        planningState.snapshot.components.get(session.componentKey);
+                if (course != null) {
+                    dayEvents.add(overlay(month, day,
+                            session.start + "–" + session.end + " · " + course.label() + " · " + session.units + " units",
+                            "Class"));
+                }
+            }
+            for (com.salmanmalvasi.studentcc.planning.AcademicSnapshot.ExamInfo exam : planningState.snapshot.exams) {
+                if (actual.equals(exam.date())) {
+                    com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component course =
+                            planningState.snapshot.byCourseId.get(exam.courseId);
+                    dayEvents.add(overlay(month, day,
+                            exam.title + " · " + (course == null ? "" : course.label()) + " · "
+                                    + java.time.Instant.ofEpochMilli(exam.start)
+                                            .atZone(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE)
+                                            .toLocalTime()
+                                    + " · " + exam.venue,
+                            "Exam"));
+                }
+            }
+            for (com.salmanmalvasi.studentcc.planning.PlanRepository.Plan plan : planningState.plans) {
+                try {
+                    if (!plan.cancelled && !actual.isBefore(java.time.LocalDate.parse(plan.from))
+                            && !actual.isAfter(java.time.LocalDate.parse(plan.to))
+                            && (!"Classes".equals(plan.mode) || plan.sessionIds.stream().anyMatch(id -> id.contains("|" + actual + "|")))) {
+                        dayEvents.add(overlay(month, day,
+                                plan.label + " · Local absence plan"
+                                        + (!planningState.snapshot.generation.equals(plan.baseline) ? " · Baseline changed" : ""),
+                                "Saved plan"));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
 
+        if (toggleHolidayClassesButton != null) {
+            toggleHolidayClassesButton.setVisibility(showHolidayToggle ? View.VISIBLE : View.GONE);
+            if (showHolidayToggle) {
+                toggleHolidayClassesButton.setText(holidayToggleLabel);
+            }
+        }
         String placeholder = dayEvents.isEmpty()
                 ? getString(R.string.calendar_no_events_day_hint)
                 : "";
@@ -413,9 +524,44 @@ public class CalendarFragment extends Fragment {
     }
 
     @Override
+    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+        com.salmanmalvasi.studentcc.planning.AttendanceViewModel model =
+                new androidx.lifecycle.ViewModelProvider(this).get(com.salmanmalvasi.studentcc.planning.AttendanceViewModel.class);
+        model.state.observe(getViewLifecycleOwner(), state -> {
+            planningState = state;
+            if (selectedDay > 0 && !currentMonth.isEmpty()) showEventsForDay(currentMonth, selectedDay);
+        });
+    }
+
+    private java.time.LocalDate selectedDate() {
+        try {
+            return java.time.YearMonth.parse(currentMonth,
+                    new java.time.format.DateTimeFormatterBuilder().parseCaseInsensitive()
+                            .appendPattern("MMMM uuuu").toFormatter(Locale.ENGLISH)).atDay(selectedDay);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private CalendarEvent overlay(String month, int day, String text, String category) {
+        return new CalendarEvent(month, day, text, "Other", "", category);
+    }
+
+    @Override
+    public void onSaveInstanceState(@NonNull Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString("month", currentMonth);
+        out.putInt("day", selectedDay);
+        out.putBoolean("showHolidayClasses", showHolidayClasses);
+    }
+
+    @Override
     public void onDestroyView() {
         super.onDestroyView();
         disposables.clear();
+        planningState = null;
+        toggleHolidayClassesButton = null;
     }
 
     private long lastSyncClickTime = 0;
@@ -600,6 +746,9 @@ public class CalendarFragment extends Fragment {
             if (item.day <= 0) {
                 holder.dayText.setText("");
                 holder.eventIndicator.setVisibility(View.GONE);
+                holder.dayContainer.setBackground(null);
+                holder.dayContainer.setBackgroundTintList(null);
+                holder.dayContainer.setClickable(false);
                 holder.itemView.setBackgroundColor(Color.TRANSPARENT);
                 holder.itemView.setClickable(false);
                 return;
@@ -608,10 +757,9 @@ public class CalendarFragment extends Fragment {
             holder.dayText.setText(String.valueOf(item.day));
             holder.itemView.setClickable(true);
 
-            // Default text color - use theme-aware color
-            TypedValue typedValue = new TypedValue();
-            holder.itemView.getContext().getTheme().resolveAttribute(android.R.attr.textColorPrimary, typedValue, true);
-            int textColor = typedValue.data;
+            // Default text color - use Material colorOnSurface so light/dark modes stay legible
+            int textColor = com.google.android.material.color.MaterialColors.getColor(
+                    holder.dayText, com.google.android.material.R.attr.colorOnSurface);
 
             int backgroundColor = Color.TRANSPARENT;
             int indicatorColor = ContextCompat.getColor(requireContext(), R.color.event_indicator);
@@ -649,13 +797,19 @@ public class CalendarFragment extends Fragment {
                 }
             }
 
-            holder.dayContainer.setBackgroundResource(R.drawable.bg_calendar_day);
+            int fillColor = backgroundColor;
             if (item.day == highlightedDay) {
-                holder.dayContainer.setBackgroundTintList(android.content.res.ColorStateList
-                        .valueOf(ContextCompat.getColor(requireContext(), R.color.calendar_selected_bg)));
+                fillColor = ContextCompat.getColor(requireContext(), R.color.calendar_selected_bg);
                 textColor = ContextCompat.getColor(requireContext(), R.color.calendar_selected_day_text);
+            }
+            if (fillColor != Color.TRANSPARENT) {
+                android.graphics.drawable.GradientDrawable circle = new android.graphics.drawable.GradientDrawable();
+                circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                circle.setColor(fillColor);
+                holder.dayContainer.setBackground(circle);
             } else {
-                holder.dayContainer.setBackgroundTintList(android.content.res.ColorStateList.valueOf(backgroundColor));
+                holder.dayContainer.setBackgroundResource(R.drawable.bg_calendar_day);
+                holder.dayContainer.setBackgroundTintList(null);
             }
 
             holder.dayContainer.setOnClickListener(v -> {

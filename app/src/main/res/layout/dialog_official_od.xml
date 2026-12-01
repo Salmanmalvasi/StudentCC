@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="20dp">
+
+    <androidx.core.widget.NestedScrollView android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:fillViewport="true">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/official_od_title" android:textColor="?attr/colorOnSurface"
+        android:textSize="22sp" android:textStyle="bold" />
+    <TextView android:id="@+id/text_official_od_count" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:layout_marginTop="8dp"
+        android:textColor="?attr/colorPrimary" android:textSize="28sp" android:textStyle="bold"
+        android:text="@string/official_od_unknown" />
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/official_od_source" android:textColor="?attr/colorOnSurfaceVariant" />
+    <TextView android:id="@+id/text_official_od_explanation" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:layout_marginTop="12dp"
+        android:text="@string/official_od_explanation" android:textColor="?attr/colorOnSurface" />
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="8dp" android:text="@string/official_od_details_note"
+        android:textColor="?attr/colorOnSurfaceVariant" android:textSize="12sp" />
+    <TextView android:id="@+id/text_official_od_status" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:layout_marginTop="8dp"
+        android:textColor="?attr/colorOnSurfaceVariant" android:accessibilityLiveRegion="polite" />
+    <ProgressBar android:id="@+id/progress_official_od" style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent" android:layout_height="4dp"
+        android:indeterminate="true" android:visibility="gone" />
+    <androidx.recyclerview.widget.RecyclerView android:id="@+id/recycler_official_od"
+        android:layout_width="match_parent" android:layout_height="wrap_content" android:nestedScrollingEnabled="false"
+        android:layout_marginTop="12dp" android:clipToPadding="false" android:paddingBottom="8dp" />
+        </LinearLayout>
+    </androidx.core.widget.NestedScrollView>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="end" android:orientation="horizontal">
+        <com.google.android.material.button.MaterialButton android:id="@+id/button_official_od_refresh"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/official_od_refresh" />
+        <com.google.android.material.button.MaterialButton android:id="@+id/button_official_od_close"
+            style="?attr/borderlessButtonStyle" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:layout_marginStart="8dp"
+            android:text="@string/official_od_close" />
+    </LinearLayout>
+</LinearLayout>

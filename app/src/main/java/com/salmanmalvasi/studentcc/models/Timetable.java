@@ -94,5 +94,9 @@ public class Timetable {
         public String courseTitle;
         public String venue;
         public Integer attendancePercentage;
+        @androidx.room.Ignore
+        public Integer simulatedAttendancePercentage;
+        @androidx.room.Ignore
+        public int simulatedMissedUnits;
     }
 }

@@ -87,7 +87,10 @@ public class HomeFragment extends Fragment {
     private boolean showingAttendanceCounts = false;
     private int attendedClasses = 0;
     private int totalClasses = 0;
+    private int cachedSimMissed = 0;
     private float overallAttendance = 0f;
+    private ViewPager2 timetablePager;
+    private TextView lastUpdatedView;
 
     public HomeFragment() {
         // Required empty public constructor
@@ -98,37 +101,63 @@ public class HomeFragment extends Fragment {
                 android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES;
     }
 
+    private final BroadcastReceiver odAndDataReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!isAdded())
+                return;
+            com.salmanmalvasi.studentcc.models.OfficialOdSummary cachedOd = com.salmanmalvasi.studentcc.helpers.OfficialOdRepository
+                    .getInstance(context).getCached();
+            if (statsCarouselAdapter != null) {
+                statsCarouselAdapter.updateStat(1, cachedOd != null ? cachedOd.totalCount + "/40" : "--/40",
+                        "OD Classes");
+            }
+            if ("DATA_UPDATED".equals(intent.getAction())) {
+                refreshAttendanceFromDatabase(
+                        AppDatabase.getInstance(context),
+                        SettingsRepository.getSharedPreferences(context));
+                // Refresh the timetable so each card re-renders with the latest
+                // simulation overlay (simulatedMissedUnits / simulatedAttendancePercentage).
+                if (timetablePager != null && timetablePager.getAdapter() != null) {
+                    timetablePager.getAdapter().notifyDataSetChanged();
+                }
+            }
+        }
+    };
+
     @Override
     public void onResume() {
         super.onResume();
-        // Register broadcast receiver
-        // IntentFilter filter = new IntentFilter("OD_COUNT_UPDATED");
-        // if (android.os.Build.VERSION.SDK_INT >=
-        // android.os.Build.VERSION_CODES.TIRAMISU) {
-        // requireContext().registerReceiver(odCountReceiver, filter,
-        // android.content.Context.RECEIVER_NOT_EXPORTED);
-        // } else {
-        // requireContext().registerReceiver(odCountReceiver, filter);
-        // }
-
-        // Manually refresh OD count when fragment resumes
-        // refreshODCount();
+        IntentFilter syncFilter = new IntentFilter("OD_COUNT_UPDATED");
+        syncFilter.addAction("DATA_UPDATED");
+        ContextCompat.registerReceiver(requireContext(), odAndDataReceiver, syncFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED);
+        com.salmanmalvasi.studentcc.models.OfficialOdSummary cachedOd = com.salmanmalvasi.studentcc.helpers.OfficialOdRepository
+                .getInstance(requireContext()).getCached();
+        if (statsCarouselAdapter != null && cachedOd != null) {
+            statsCarouselAdapter.updateStat(1, cachedOd.totalCount + "/40", "OD Classes");
+        }
 
         // Register in-app message receiver for real-time popups
         IntentFilter msgFilter = new IntentFilter("NEW_IN_APP_MESSAGE");
         ContextCompat.registerReceiver(requireContext(), inAppMessageReceiver, msgFilter,
                 ContextCompat.RECEIVER_NOT_EXPORTED);
+
+        refreshAttendanceFromDatabase(
+                AppDatabase.getInstance(requireContext()),
+                SettingsRepository.getSharedPreferences(requireContext()));
+        updateLastUpdatedIndicator(lastUpdatedView);
+        if (timetablePager != null && timetablePager.getAdapter() != null) {
+            timetablePager.getAdapter().notifyDataSetChanged();
+        }
     }
 
     @Override
     public void onPause() {
         super.onPause();
-        // Unregister broadcast receiver
-        // Unregister broadcast receiver
         try {
-            // requireContext().unregisterReceiver(odCountReceiver);
-        } catch (Exception e) {
-            // Receiver might not be registered
+            requireContext().unregisterReceiver(odAndDataReceiver);
+        } catch (Exception ignored) {
         }
 
         try {
@@ -228,6 +257,8 @@ public class HomeFragment extends Fragment {
         dateTextView.setText(dateFormat.format(new Date()));
 
         TextView lastUpdatedTextView = homeFragment.findViewById(R.id.text_view_last_updated);
+        this.lastUpdatedView = lastUpdatedTextView;
+        this.timetablePager = timetable;
         updateLastUpdatedIndicator(lastUpdatedTextView);
 
         MaterialCardView calendarCard = homeFragment.findViewById(R.id.calendar_card);
@@ -242,84 +273,25 @@ public class HomeFragment extends Fragment {
         // Recalculate attendance directly from Room database to guarantee accuracy
         AppDatabase appDatabase = AppDatabase.getInstance(this.requireContext());
         refreshAttendanceFromDatabase(appDatabase, sharedPreferences);
-        io.reactivex.rxjava3.core.Single.zip(
-                appDatabase.attendanceRecordDao().getAll(),
-                appDatabase.coursesDao().getAllCourses(),
-                appDatabase.coursesDao().getAllSlots(),
-                (records, courses, slots) -> new Object[] { records, courses, slots })
-                .subscribeOn(Schedulers.single())
+        com.salmanmalvasi.studentcc.helpers.OfficialOdRepository odRepository = com.salmanmalvasi.studentcc.helpers.OfficialOdRepository
+                .getInstance(requireContext());
+        com.salmanmalvasi.studentcc.models.OfficialOdSummary cachedOd = odRepository.getCached();
+        if (statsCarouselAdapter != null) {
+            statsCarouselAdapter.updateStat(1, cachedOd != null ? cachedOd.totalCount + "/40" : "--/40", "OD Classes");
+        }
+        disposables.add(odRepository.refreshIfNeeded()
                 .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(result -> {
-                    @SuppressWarnings("unchecked")
-                    java.util.List<AttendanceRecord> attendanceRecords = (java.util.List<AttendanceRecord>) ((Object[]) result)[0];
-                    @SuppressWarnings("unchecked")
-                    java.util.List<com.salmanmalvasi.studentcc.models.Course> courses = (java.util.List<com.salmanmalvasi.studentcc.models.Course>) ((Object[]) result)[1];
-                    @SuppressWarnings("unchecked")
-                    java.util.List<com.salmanmalvasi.studentcc.models.Slot> slots = (java.util.List<com.salmanmalvasi.studentcc.models.Slot>) ((Object[]) result)[2];
-
-                    java.util.Map<Integer, String> courseCodeById = new java.util.HashMap<>();
-                    for (com.salmanmalvasi.studentcc.models.Course c : courses) {
-                        courseCodeById.put(c.id, c.code != null ? c.code : "");
+                .subscribe(summary -> {
+                    if (statsCarouselAdapter != null && summary != null) {
+                        statsCarouselAdapter.updateStat(1, summary.totalCount + "/40", "OD Classes");
                     }
-                    java.util.Map<Integer, java.util.List<String>> slotsByCourseId = new java.util.HashMap<>();
-                    for (com.salmanmalvasi.studentcc.models.Slot s : slots) {
-                        if (s.courseId != null && s.slot != null && !s.slot.isEmpty()) {
-                            slotsByCourseId.computeIfAbsent(s.courseId, k -> new java.util.ArrayList<>()).add(s.slot);
-                        }
-                    }
-
-                    java.util.Map<String, Integer> weightByCourseDate2 = new java.util.HashMap<>();
-                    for (AttendanceRecord record : attendanceRecords) {
-                        if (record.status != null) {
-                            String status = record.status.trim().toLowerCase();
-                            boolean isOD = status.equals("od") || status.equals("on duty") || status.contains("od")
-                                    || status.contains("on duty") || status.contains("duty");
-                            if (!isOD)
-                                continue;
-
-                            String dateKey = record.dateString != null ? record.dateString
-                                    : String.valueOf(record.date);
-                            String key = (record.courseId != null ? record.courseId : -1) + "|" + dateKey;
-
-                            int weight = 1;
-                            if (record.courseId != null) {
-                                String code = courseCodeById.getOrDefault(record.courseId, "");
-                                java.util.List<String> courseSlots = slotsByCourseId.get(record.courseId);
-                                boolean isLabDouble = code != null && code.endsWith("P") && !(code.startsWith("BSTS"));
-                                boolean eActsAsLab = false;
-                                if (!isLabDouble && code != null && code.endsWith("E") && courseSlots != null) {
-                                    for (String raw : courseSlots) {
-                                        String s = raw.replaceAll("\\s", "");
-                                        if (s.matches(".*L\\d+.*")) {
-                                            eActsAsLab = true;
-                                        }
-                                    }
-                                }
-                                if (isLabDouble || eActsAsLab) {
-                                    weight = 2;
-                                }
-                            }
-                            Integer prev = weightByCourseDate2.get(key);
-                            if (prev == null || weight > prev) {
-                                weightByCourseDate2.put(key, weight);
-                            }
-                        }
-                    }
-                    int odUsed = 0;
-                    for (Integer w : weightByCourseDate2.values()) {
-                        odUsed += (w != null ? w : 0);
-                    }
-
+                }, error -> {
+                    com.salmanmalvasi.studentcc.models.OfficialOdSummary fallback = odRepository.getCached();
                     if (statsCarouselAdapter != null) {
-                        statsCarouselAdapter.updateStat(1, odUsed + "/40", "OD Classes");
+                        statsCarouselAdapter.updateStat(1, fallback != null ? fallback.totalCount + "/40" : "--/40",
+                                "OD Classes");
                     }
-
-                }, throwable -> {
-                    if (statsCarouselAdapter != null) {
-                        statsCarouselAdapter.updateStat(1, "0/40", "OD Classes");
-                    }
-                    android.util.Log.e("HomeFragment", "Error calculating OD completed", throwable);
-                });
+                }));
 
         // Calendar Card Setup
         // Removed dynamic upcoming event loading to force "View schedule" text
@@ -397,6 +369,7 @@ public class HomeFragment extends Fragment {
                                                 .putBoolean("holiday_" + position, true)
                                                 .putInt("working_override_" + position, -1)
                                                 .apply();
+                                        syncDayOverride(position, -1);
                                         v.setAlpha(0.5f);
                                         break;
                                     case 1: // Work as Monday
@@ -411,15 +384,17 @@ public class HomeFragment extends Fragment {
                                                 .putBoolean("holiday_" + position, false)
                                                 .putInt("working_override_" + position, targetDay)
                                                 .apply();
+                                        syncDayOverride(position, targetDay);
                                         v.setAlpha(1.0f);
                                         break;
                                     case 6: // Clear Working Override
                                         sharedPreferences.edit()
                                                 .putInt("working_override_" + position, -1)
                                                 .apply();
-                                        // keep current holiday flag
-                                        v.setAlpha(sharedPreferences.getBoolean("holiday_" + position, false) ? 0.5f
-                                                : 1.0f);
+                                        boolean stillHoliday = sharedPreferences.getBoolean("holiday_" + position,
+                                                false);
+                                        syncDayOverride(position, stillHoliday ? -1 : null);
+                                        v.setAlpha(stillHoliday ? 0.5f : 1.0f);
                                         break;
                                 }
 
@@ -432,6 +407,7 @@ public class HomeFragment extends Fragment {
                     // Weekday: simple holiday toggle
                     boolean current = sharedPreferences.getBoolean("holiday_" + position, false);
                     sharedPreferences.edit().putBoolean("holiday_" + position, !current).apply();
+                    syncDayOverride(position, !current ? -1 : null);
                     v.setAlpha(!current ? 0.5f : 1.0f);
                     if (timetable.getAdapter() != null) {
                         timetable.getAdapter().notifyItemChanged(position);
@@ -603,6 +579,12 @@ public class HomeFragment extends Fragment {
             if (isAdded()) {
                 SharedPreferences sp = SettingsRepository.getSharedPreferences(requireContext());
                 refreshAttendanceFromDatabase(appDatabase, sp);
+                com.salmanmalvasi.studentcc.models.OfficialOdSummary cachedOd2 = com.salmanmalvasi.studentcc.helpers.OfficialOdRepository
+                        .getInstance(requireContext()).getCached();
+                if (statsCarouselAdapter != null) {
+                    statsCarouselAdapter.updateStat(1, cachedOd2 != null ? cachedOd2.totalCount + "/40" : "--/40",
+                            "OD Classes");
+                }
                 TextView lastUpdatedTv = homeFragment.findViewById(R.id.text_view_last_updated);
                 updateLastUpdatedIndicator(lastUpdatedTv);
                 if (timetable != null && timetable.getAdapter() != null) {
@@ -629,11 +611,19 @@ public class HomeFragment extends Fragment {
     }
 
     private void refreshAttendanceFromDatabase(AppDatabase appDatabase, SharedPreferences sharedPreferences) {
+        if (!isAdded() || getContext() == null) return;
+        Context appContext = requireContext().getApplicationContext();
         disposables.add(
-                appDatabase.attendanceDao().getAll()
+                io.reactivex.rxjava3.core.Single.zip(
+                                appDatabase.attendanceDao().getAll(),
+                                io.reactivex.rxjava3.core.Single.fromCallable(() ->
+                                        com.salmanmalvasi.studentcc.planning.AttendanceSimulation.load(appContext)),
+                                android.util.Pair::new)
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(attendances -> {
+                        .subscribe(result -> {
+                            List<com.salmanmalvasi.studentcc.models.Attendance> attendances = result.first;
+                            com.salmanmalvasi.studentcc.planning.AttendanceSimulation.Overlay sim = result.second;
                             if (attendances != null && !attendances.isEmpty()) {
                                 int sumAttended = 0;
                                 int sumTotal = 0;
@@ -643,6 +633,10 @@ public class HomeFragment extends Fragment {
                                     if (a.total != null)
                                         sumTotal += a.total;
                                 }
+                                attendedClasses = sumAttended;
+                                totalClasses = sumTotal;
+                                overallAttendance = sumTotal > 0 ? (sumAttended * 100f) / sumTotal : 0f;
+                                cachedSimMissed = sim != null ? sim.totalMissed : 0;
                                 if (sumTotal > 0) {
                                     attendedClasses = sumAttended;
                                     totalClasses = sumTotal;
@@ -661,10 +655,39 @@ public class HomeFragment extends Fragment {
                                                 getAttendanceSubtitle(sharedPreferences));
                                     }
                                 }
+                            } else {
+                                attendedClasses = 0;
+                                totalClasses = 0;
+                                overallAttendance = 0f;
+                                cachedSimMissed = 0;
                             }
+                            renderOverallAttendanceStat(sharedPreferences);
                         }, throwable -> {
                             android.util.Log.e("HomeFragment", "Error loading attendance from DB", throwable);
                         }));
+    }
+
+    private void renderOverallAttendanceStat(SharedPreferences sharedPreferences) {
+        if (statsCarouselAdapter == null) return;
+        int effTotal = totalClasses + (totalClasses > 0 ? cachedSimMissed : 0);
+        float effPct = effTotal > 0 ? (attendedClasses * 100f) / effTotal : 0f;
+        boolean simActive = cachedSimMissed > 0 && totalClasses > 0;
+        String value;
+        if (simActive) {
+            value = showingAttendanceCounts
+                    ? attendedClasses + "/" + effTotal + " (Sim)"
+                    : String.format(java.util.Locale.ENGLISH, "%.2f%% (Sim)", effPct);
+        } else {
+            value = showingAttendanceCounts
+                    ? attendedClasses + "/" + totalClasses
+                    : String.format(java.util.Locale.ENGLISH, "%.2f%%", overallAttendance);
+        }
+        String subtitle = getAttendanceSubtitle(sharedPreferences, attendedClasses, effTotal);
+        if (simActive) {
+            subtitle = String.format(java.util.Locale.ENGLISH,
+                    "Sim (-%d) · Official %.2f%%", cachedSimMissed, overallAttendance);
+        }
+        statsCarouselAdapter.updateStat(0, value, subtitle);
     }
 
     private void setupStatsCarousel(View homeFragment, SharedPreferences sharedPreferences) {
@@ -685,24 +708,45 @@ public class HomeFragment extends Fragment {
         statsCarouselAdapter.setOnStatClickListener((position, item) -> {
             if (position == 0) {
                 toggleAttendanceDisplay(sharedPreferences);
+            } else if (position == 1) {
+                new com.salmanmalvasi.studentcc.fragments.dialogs.OfficialOdDialogFragment()
+                        .show(getParentFragmentManager(), "official_od");
             }
         });
         statsCarousel.setAdapter(statsCarouselAdapter);
     }
 
+    private void syncDayOverride(int weekdayIndex, Integer followDay) {
+        if (!isAdded())
+            return;
+        new com.salmanmalvasi.studentcc.planning.ScheduleOverrideRepository(requireContext())
+                .setDay(
+                        com.salmanmalvasi.studentcc.planning.AcademicRepository.scope(requireContext()),
+                        com.salmanmalvasi.studentcc.planning.ScheduleOverrideRepository.dateForWeekday(weekdayIndex),
+                        followDay);
+        com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(requireContext());
+        com.salmanmalvasi.studentcc.planning.TimetableReminderScheduler.request(requireContext());
+    }
+
     private String getAttendanceSubtitle(SharedPreferences sharedPreferences) {
+        return getAttendanceSubtitle(sharedPreferences, attendedClasses, totalClasses);
+    }
+
+    private String getAttendanceSubtitle(SharedPreferences sharedPreferences, int attended, int total) {
         String studentType = sharedPreferences.getString("student_type", "");
-        if (!"day_scholar".equals(studentType) || totalClasses <= 0) {
+        if (!"day_scholar".equals(studentType) || total <= 0) {
             return "Attendance";
         }
 
-        double target = 0.85;
-        if (overallAttendance < 85f) {
-            int x = (int) Math.ceil((target * totalClasses - attendedClasses) / (1 - target));
-            return "Attend " + x + " more for 85%";
+        if (!com.salmanmalvasi.studentcc.planning.AttendanceEngine.atLeast(
+                attended, total, 85.0)) {
+            long x = com.salmanmalvasi.studentcc.planning.AttendanceEngine.requiredAttendance(
+                    attended, total, 85.0);
+            return x >= 0 ? "Attend " + x + " more for 85%" : "Attendance";
         }
 
-        int y = (int) Math.floor((attendedClasses - target * totalClasses) / target);
+        long y = com.salmanmalvasi.studentcc.planning.AttendanceEngine.algebraicSkipCapacity(
+                attended, total, 85.0);
         return "Can skip " + y + " classes";
     }
 
@@ -712,6 +756,7 @@ public class HomeFragment extends Fragment {
                 ? attendedClasses + "/" + totalClasses
                 : String.format(java.util.Locale.ENGLISH, "%.2f%%", overallAttendance);
         statsCarouselAdapter.updateStat(0, value, getAttendanceSubtitle(sharedPreferences));
+        renderOverallAttendanceStat(sharedPreferences);
 
         Bundle bundle = new Bundle();
         bundle.putString("display_mode", showingAttendanceCounts ? "counts" : "percentage");
@@ -736,7 +781,8 @@ public class HomeFragment extends Fragment {
         }
         Chip addWidget = homeFragment.findViewById(R.id.chip_add_widget);
         if (addWidget != null) {
-            addWidget.setOnClickListener(v -> com.salmanmalvasi.studentcc.helpers.WidgetHelper.showWidgetPickerDialog(requireContext()));
+            addWidget.setOnClickListener(
+                    v -> com.salmanmalvasi.studentcc.helpers.WidgetHelper.showWidgetPickerDialog(requireContext()));
         }
 
         calendar.setOnClickListener(v -> {
@@ -752,7 +798,8 @@ public class HomeFragment extends Fragment {
         if (cardWidgetPrompt != null) {
             SharedPreferences sp = SettingsRepository.getSharedPreferences(requireContext());
             boolean dismissed = sp.getBoolean("widget_prompt_dismissed", false);
-            boolean alreadyInstalled = com.salmanmalvasi.studentcc.helpers.WidgetHelper.hasAnyWidgetInstalled(requireContext());
+            boolean alreadyInstalled = com.salmanmalvasi.studentcc.helpers.WidgetHelper
+                    .hasAnyWidgetInstalled(requireContext());
 
             if (!dismissed && !alreadyInstalled) {
                 cardWidgetPrompt.setVisibility(View.VISIBLE);

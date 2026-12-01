@@ -111,15 +111,46 @@ public class VTOPHtmlParsers {
         public final String slot;
         public final String classId;
         public final String slotName;
+        public final String semesterSubId;
+        public final String registerNumber;
+        public final String serverCourseId;
+        public final String serverCourseType;
 
         public DetailedAttendanceLink(String courseCode, String courseTitle, String courseType,
                                       String slot, String classId, String slotName) {
+            this(courseCode, courseTitle, courseType, slot, classId, slotName, "", "", "", "");
+        }
+
+        public DetailedAttendanceLink(String courseCode, String courseTitle, String courseType,
+                                      String slot, String classId, String slotName, String semesterSubId,
+                                      String registerNumber, String serverCourseId, String serverCourseType) {
             this.courseCode = courseCode;
             this.courseTitle = courseTitle;
             this.courseType = courseType;
             this.slot = slot;
             this.classId = classId;
             this.slotName = slotName;
+            this.semesterSubId = semesterSubId;
+            this.registerNumber = registerNumber;
+            this.serverCourseId = serverCourseId;
+            this.serverCourseType = serverCourseType;
+        }
+
+        public Map<String, String> requestParameters(String csrf, String authorizedUsername, String semester) {
+            Map<String, String> parameters = new LinkedHashMap<>();
+            parameters.put("_csrf", csrf);
+            parameters.put("authorizedID", authorizedUsername);
+            parameters.put("x", String.valueOf(System.currentTimeMillis()));
+            if (!serverCourseId.isEmpty()) {
+                parameters.put("semesterSubId", semesterSubId.isEmpty() ? semester : semesterSubId);
+                parameters.put("registerNumber", registerNumber);
+                parameters.put("courseId", serverCourseId);
+                parameters.put("courseType", serverCourseType);
+            } else {
+                parameters.put("classId", classId);
+                parameters.put("slotName", slotName);
+            }
+            return parameters;
         }
     }
 
@@ -492,124 +523,7 @@ public class VTOPHtmlParsers {
     }
 
     public static AttendanceSummaryResult parseAttendanceSummary(String html, List<Course> courses, List<Slot> slots) {
-        List<Attendance> attendances = new ArrayList<>();
-        if (html == null) return new AttendanceSummaryResult(attendances, 0, 0, 0f);
-
-        String unescaped = html.replace("\\u003C", "<").replace("\\u003E", ">")
-                               .replace("\\u003c", "<").replace("\\u003e", ">")
-                               .replace("\\r", "\r").replace("\\n", "\n")
-                               .replace("\\\"", "\"").replace("\\\\", "\\");
-        Document doc = Jsoup.parse(unescaped);
-
-        Element container = doc.getElementById("getStudentDetails");
-        Element table = (container != null) ? container.selectFirst("table") : null;
-        if (table == null && container != null && "table".equalsIgnoreCase(container.tagName())) {
-            table = container;
-        }
-        if (table == null) {
-            table = doc.selectFirst("table");
-        }
-        if (table == null && container != null) {
-            table = container;
-        }
-        if (table == null) {
-            return new AttendanceSummaryResult(attendances, 0, 0, 0f);
-        }
-
-        Elements headers = table.select("th");
-        int courseTypeIdx = -1, slotIdx = -1, attendedIdx = -1, totalIdx = -1, percentageIdx = -1, codeIdx = -1;
-
-        for (int i = 0; i < headers.size(); i++) {
-            String heading = headers.get(i).text().toLowerCase(Locale.US);
-            if (heading.contains("course") && heading.contains("type")) {
-                courseTypeIdx = i;
-            } else if (heading.contains("course") && (heading.contains("code") || heading.contains("title"))) {
-                if (heading.contains("code") && codeIdx < 0) codeIdx = i;
-            } else if (heading.contains("slot")) {
-                slotIdx = i;
-            } else if (heading.contains("attended")) {
-                attendedIdx = i;
-            } else if (heading.contains("total")) {
-                totalIdx = i;
-            } else if (heading.contains("percentage") || heading.contains("%")) {
-                percentageIdx = i;
-            }
-        }
-
-        if (codeIdx < 0) codeIdx = 1;
-        if (courseTypeIdx < 0) courseTypeIdx = 3;
-        if (slotIdx < 0) slotIdx = 4;
-        if (attendedIdx < 0) attendedIdx = 6;
-        if (totalIdx < 0) totalIdx = 7;
-        if (percentageIdx < 0) percentageIdx = 8;
-
-        Elements rows = table.select("tr");
-        int attendedClasses = 0;
-        int totalClasses = 0;
-
-        for (int i = 0; i < rows.size(); i++) {
-            Element row = rows.get(i);
-            Elements headerCells = row.select("th");
-            if (!headerCells.isEmpty()) continue;
-
-            Elements cells = row.select("td");
-            if (cells.size() < 5) continue;
-
-            String courseTypeText = (courseTypeIdx < cells.size()) ? cells.get(courseTypeIdx).text().trim() : "";
-            int courseType = courseTypeText.toLowerCase(Locale.US).contains("lab") ? Course.TYPE_LAB : Course.TYPE_THEORY;
-
-            String slotText = (slotIdx < cells.size()) ? cells.get(slotIdx).text().trim() : "";
-            String[] slotParts = slotText.split("\\+");
-            String slot = slotParts.length > 0 ? slotParts[0].trim() : slotText;
-
-            String courseCode = (codeIdx < cells.size()) ? cells.get(codeIdx).text().trim() : "";
-
-            Integer courseId = resolveCourseId(courses, slots, slot, courseType, courseCode);
-            if (courseId == null) {
-                if (courses != null && i - 1 < courses.size()) {
-                    courseId = courses.get(i - 1).id;
-                } else {
-                    continue;
-                }
-            }
-
-            Attendance att = new Attendance();
-            att.id = attendances.size() + 1;
-            att.courseId = courseId;
-
-            String attendedStr = (attendedIdx < cells.size()) ? cells.get(attendedIdx).text().trim() : "";
-            String totalStr = (totalIdx < cells.size()) ? cells.get(totalIdx).text().trim() : "";
-            String pctStr = (percentageIdx < cells.size()) ? cells.get(percentageIdx).text().replaceAll("[^0-9]", "").trim() : "";
-
-            try {
-                att.attended = !attendedStr.isEmpty() ? Integer.parseInt(attendedStr.replaceAll("[^0-9]", "")) : null;
-                att.total = !totalStr.isEmpty() ? Integer.parseInt(totalStr.replaceAll("[^0-9]", "")) : null;
-
-                if (!pctStr.isEmpty()) {
-                    att.percentage = Integer.parseInt(pctStr);
-                } else if (att.attended != null && att.total != null && att.total > 0) {
-                    att.percentage = (int) Math.round((att.attended * 10000.0) / att.total) / 100;
-                } else {
-                    att.percentage = 0;
-                }
-
-                if (att.attended != null) attendedClasses += att.attended;
-                if (att.total != null) totalClasses += att.total;
-            } catch (Exception e) {
-                att.attended = 0;
-                att.total = 0;
-                att.percentage = 0;
-            }
-
-            attendances.add(att);
-        }
-
-        float overallAttendance = 0.0f;
-        if (totalClasses > 0) {
-            overallAttendance = Math.round((attendedClasses * 10000.0) / totalClasses) / 100.0f;
-        }
-
-        return new AttendanceSummaryResult(attendances, attendedClasses, totalClasses, overallAttendance);
+        return VTOPAttendanceParser.summary(html, courses, slots);
     }
 
     public static List<Attendance> parseAttendanceSummary(String html, Map<String, Integer> courseIdByCode) {
@@ -626,75 +540,11 @@ public class VTOPHtmlParsers {
     }
 
     public static List<DetailedAttendanceLink> parseDetailedAttendanceLinks(String html) {
-        List<DetailedAttendanceLink> links = new ArrayList<>();
-        if (html == null) return links;
-        String unescaped = html.replace("\\u003C", "<").replace("\\u003E", ">")
-                               .replace("\\u003c", "<").replace("\\u003e", ">")
-                               .replace("\\r", "\r").replace("\\n", "\n")
-                               .replace("\\\"", "\"").replace("\\\\", "\\");
-        Document doc = Jsoup.parse(unescaped);
-        Elements rows = doc.select("tr");
-
-        for (Element row : rows) {
-            Element viewLink = row.selectFirst("a[onclick*='processViewAttendanceDetail']");
-            if (viewLink != null) {
-                String onclick = viewLink.attr("onclick");
-                Matcher m = Pattern.compile("processViewAttendanceDetail\\('([^']+)'\\s*,\\s*'([^']+)'\\)").matcher(onclick);
-                if (m.find()) {
-                    String classId = m.group(1);
-                    String slotName = m.group(2);
-                    Elements cells = row.select("td");
-                    String courseCode = cells.size() > 1 ? cells.get(1).text().trim() : "";
-                    String courseTitle = cells.size() > 2 ? cells.get(2).text().trim() : "";
-                    String courseType = cells.size() > 3 ? cells.get(3).text().trim() : "";
-                    String slot = cells.size() > 4 ? cells.get(4).text().split("\\+")[0].trim() : "";
-                    links.add(new DetailedAttendanceLink(courseCode, courseTitle, courseType, slot, classId, slotName));
-                }
-            }
-        }
-        return links;
+        return VTOPAttendanceParser.links(html);
     }
 
     public static List<AttendanceRecord> parseDetailedAttendanceRecords(String html, int courseId, String slotName) {
-        List<AttendanceRecord> records = new ArrayList<>();
-        if (html == null) return records;
-        String unescaped = html.replace("\\u003C", "<").replace("\\u003E", ">")
-                               .replace("\\u003c", "<").replace("\\u003e", ">")
-                               .replace("\\r", "\r").replace("\\n", "\n")
-                               .replace("\\\"", "\"").replace("\\\\", "\\");
-        Document doc = Jsoup.parse(unescaped);
-        Elements tables = doc.getElementsByTag("table");
-        SimpleDateFormat dateFormat = new SimpleDateFormat("dd-MMM-yyyy", Locale.ENGLISH);
-
-        String session = (slotName != null && slotName.replaceAll("\\s", "").matches(".*L\\d+.*")) ? "Lab" : "Class";
-
-        for (Element table : tables) {
-            Elements rows = table.getElementsByTag("tr");
-            for (int i = 1; i < rows.size(); i++) {
-                Elements cells = rows.get(i).getElementsByTag("td");
-                if (cells.size() >= 5) {
-                    String dateStr = cells.get(1).text().trim();
-                    String status = cells.get(4).text().trim();
-                    if (!dateStr.isEmpty() && !status.isEmpty() && !dateStr.equalsIgnoreCase("Date")) {
-                        AttendanceRecord record = new AttendanceRecord();
-                        record.courseId = courseId;
-                        record.dateString = dateStr;
-                        record.status = status;
-                        record.remarks = slotName;
-                        record.session = session;
-                        try {
-                            Date parsedDate = dateFormat.parse(dateStr);
-                            record.date = parsedDate != null ? parsedDate.getTime() : System.currentTimeMillis();
-                        } catch (Exception e) {
-                            record.date = System.currentTimeMillis();
-                        }
-                        records.add(record);
-                    }
-                }
-            }
-            if (!records.isEmpty()) break;
-        }
-        return records;
+        return VTOPAttendanceParser.records(html, courseId, slotName);
     }
 
     public static List<CalendarEvent> parseCalendarEvents(String html, String monthName) {

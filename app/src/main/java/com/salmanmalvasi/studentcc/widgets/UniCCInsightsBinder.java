@@ -12,6 +12,7 @@ import com.salmanmalvasi.studentcc.helpers.VitGradePredictor;
 import com.salmanmalvasi.studentcc.integrations.unicc.UniCCClassStatistics;
 import com.salmanmalvasi.studentcc.integrations.unicc.UniCCStatisticsRepository;
 import com.salmanmalvasi.studentcc.integrations.unicc.UniCCStatisticsResult;
+import com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager;
 import com.salmanmalvasi.studentcc.models.Course;
 
 import java.text.DecimalFormat;
@@ -34,6 +35,9 @@ public final class UniCCInsightsBinder {
     private final VitGradePredictionBinder gradePrediction;
     private final UniCCStatisticsRepository repository;
     private Disposable request;
+    private Disposable sharingChanges;
+    private final StudentCCSharingManager sharingManager;
+    private String accessAccount = "";
     private Course.AllData boundCourse;
     private Double personalTotal;
     private boolean embedded;
@@ -53,6 +57,7 @@ public final class UniCCInsightsBinder {
         gradePrediction = new VitGradePredictionBinder(root.findViewById(R.id.unicc_grade_prediction),
                 R.id.text_unicc_predicted_grade, R.id.text_unicc_grade_assumptions, R.id.button_unicc_grade_ranges);
         repository = UniCCStatisticsRepository.getInstance(root.getContext());
+        sharingManager = StudentCCSharingManager.getInstance(root.getContext());
         StatisticsMetricLayout.adapt(root, R.id.unicc_metrics);
         root.findViewById(R.id.button_unicc_info).setOnClickListener(v ->
                 new MaterialAlertDialogBuilder(root.getContext())
@@ -92,11 +97,25 @@ public final class UniCCInsightsBinder {
             showUnavailable(R.string.unicc_missing_class, false);
         } else {
             fetch(false);
+            accessAccount = sharingManager.statisticsAccessAccount();
+            sharingChanges = sharingManager.observeState().observeOn(AndroidSchedulers.mainThread())
+                    .subscribe(state -> {
+                        String current = sharingManager.statisticsAccessAccount();
+                        if (!current.equals(accessAccount)) {
+                            accessAccount = current;
+                            fetch(false);
+                        }
+                    }, error -> {});
         }
     }
 
     private void fetch(boolean forceRefresh) {
         if (boundCourse == null) return;
+        if (!sharingManager.canViewClassStatistics()) {
+            if (request != null) request.dispose();
+            showUnavailable(R.string.class_statistics_sharing_required, false);
+            return;
+        }
         if (request != null) request.dispose();
         loading.setVisibility(View.VISIBLE);
         refresh.setEnabled(false);
@@ -107,6 +126,10 @@ public final class UniCCInsightsBinder {
     }
 
     private void render(UniCCStatisticsResult result) {
+        if (!sharingManager.canViewClassStatistics() || result.status == UniCCStatisticsResult.Status.SHARING_REQUIRED) {
+            showUnavailable(R.string.class_statistics_sharing_required, false);
+            return;
+        }
         loading.setVisibility(View.GONE);
         refresh.setEnabled(true);
         if (!result.hasStatistics()) {
@@ -153,6 +176,8 @@ public final class UniCCInsightsBinder {
     }
 
     public void dispose() {
+        if (sharingChanges != null) sharingChanges.dispose();
+        sharingChanges = null;
         if (request != null) {
             request.dispose();
             request = null;

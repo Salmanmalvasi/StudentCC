@@ -46,3 +46,19 @@
     public java.lang.String(...);
     public static java.lang.String valueOf(...);
 }
+
+# Persisted planning schemas, Gson TypeTokens and state-holder constructors must survive R8.
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+-keep class com.google.gson.reflect.TypeToken { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+-keepclassmembers class * {
+    @com.google.gson.annotations.SerializedName <fields>;
+}
+-keep class com.salmanmalvasi.studentcc.helpers.InAppMessageManager$InAppMessage { *; }
+-keep class com.salmanmalvasi.studentcc.models.SemesterSummary { *; }
+-keep class com.salmanmalvasi.studentcc.models.SemesterSummary$* { *; }
+-keep class com.salmanmalvasi.studentcc.planning.PlanRepository$Plan { *; }
+-keep class com.salmanmalvasi.studentcc.planning.ScheduleOverrideRepository$Saved { *; }
+-keepclassmembers class com.salmanmalvasi.studentcc.planning.** extends androidx.lifecycle.ViewModel {
+    public <init>(android.app.Application, androidx.lifecycle.SavedStateHandle);
+}

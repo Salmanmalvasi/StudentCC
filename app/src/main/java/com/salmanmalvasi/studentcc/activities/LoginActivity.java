@@ -12,6 +12,7 @@ import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Toast;
 import android.graphics.Color;
 import android.content.res.ColorStateList;
 import android.util.TypedValue;
@@ -36,10 +37,10 @@ import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import io.reactivex.rxjava3.disposables.Disposable;
 import com.salmanmalvasi.studentcc.BuildConfig;
 import com.salmanmalvasi.studentcc.R;
-import com.salmanmalvasi.studentcc.fragments.dialogs.UpdateDialogFragment;
 import com.salmanmalvasi.studentcc.helpers.SettingsRepository;
+import com.salmanmalvasi.studentcc.helpers.AppUpdateCoordinator;
 import com.salmanmalvasi.studentcc.helpers.ApkUpdateManager;
-import com.salmanmalvasi.studentcc.helpers.GitHubReleaseMetadata;
+import com.salmanmalvasi.studentcc.helpers.FirebaseMessagingHelper;
 import com.salmanmalvasi.studentcc.helpers.VTOPHelper;
 import com.salmanmalvasi.studentcc.helpers.HostelDataHelper;
 import com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager;
@@ -52,7 +53,7 @@ public class LoginActivity extends AppCompatActivity {
     SharedPreferences encryptedSharedPreferences, sharedPreferences;
     CompositeDisposable compositeDisposable = new CompositeDisposable();
     VTOPHelper vtopHelper;
-    private JSONObject pendingUpdate;
+    private final AppUpdateCoordinator.SessionState updateSession = new AppUpdateCoordinator.SessionState();
     private final BroadcastReceiver updateDownloadReceiver = ApkUpdateManager.receiver(this);
 
     // Student type and hostel selection
@@ -84,7 +85,7 @@ public class LoginActivity extends AppCompatActivity {
         EditText passwordView = findViewById(R.id.edit_text_password);
 
         String username = usernameView != null && usernameView.getText() != null ? usernameView.getText().toString().trim() : "";
-        String password = passwordView != null && passwordView.getText() != null ? passwordView.getText().toString().trim() : "";
+        String password = passwordView != null && passwordView.getText() != null ? passwordView.getText().toString() : "";
 
         if (username.isEmpty()) {
             if (usernameView != null) usernameView.setError("Registration number is required");
@@ -97,23 +98,57 @@ public class LoginActivity extends AppCompatActivity {
 
         captureLoginSharingChoice(username);
 
-        // Save login credentials
-        encryptedSharedPreferences.edit().putString("username", username).apply();
-        encryptedSharedPreferences.edit().putString("password", password).apply();
+        // If switching accounts (or starting from a clean sign-in), wipe any residual academic state first.
+        String previousAuthorized = SettingsRepository.getAuthorizedUsername(this);
+        if (!previousAuthorized.isEmpty() && !previousAuthorized.equals(normalizeLoginAccount(username))) {
+            SettingsRepository.signOut(this);
+        } else if (!SettingsRepository.isSignedIn(this)) {
+            com.salmanmalvasi.studentcc.helpers.AppDatabase.deleteDatabase(this);
+        }
+
+        // Synchronously persist the new account credentials before VTOPService reads them, and clear
+        // any stale previous session flags so the new account never inherits old data.
+        SharedPreferences.Editor mainReset = sharedPreferences.edit()
+                .putBoolean("isVTOPSignedIn", false)
+                .remove("verified_username")
+                .remove("username")
+                .remove("name")
+                .remove("cgpa")
+                .remove("totalCredits")
+                .remove("gpa")
+                .remove("attendedClasses")
+                .remove("totalClasses")
+                .remove("overallAttendance")
+                .remove("lastRefreshed")
+                .remove("semester")
+                .remove("semesterID")
+                .remove("semesterSubId")
+                .remove("availableSemesters")
+                .remove("semestersMapJson")
+                .remove("last_vtop_semester_id")
+                .remove("last_vtop_semester_owner")
+                .remove("last_csrf");
+        mainReset.commit();
+
+        SharedPreferences.Editor encEditor = encryptedSharedPreferences.edit()
+                .remove("verified_username")
+                .putString("username", username)
+                .putString("password", password);
 
         // Save hostel information if hosteller
         if ("hosteller".equals(studentType)) {
             if (editTextRoomNumber != null && editTextRoomNumber.getText() != null) {
                 roomNumber = editTextRoomNumber.getText().toString().trim();
             }
-            encryptedSharedPreferences.edit().putString("student_type", studentType).apply();
-            encryptedSharedPreferences.edit().putString("gender", gender).apply();
-            encryptedSharedPreferences.edit().putString("hostel_block", selectedBlock).apply();
-            encryptedSharedPreferences.edit().putString("mess_type", messType).apply();
-            encryptedSharedPreferences.edit().putString("room_number", roomNumber).apply();
+            encEditor.putString("student_type", studentType)
+                    .putString("gender", gender)
+                    .putString("hostel_block", selectedBlock)
+                    .putString("mess_type", messType)
+                    .putString("room_number", roomNumber);
         } else {
-            encryptedSharedPreferences.edit().putString("student_type", "day_scholar").apply();
+            encEditor.putString("student_type", "day_scholar");
         }
+        encEditor.commit();
 
         // Mandate legacy WebView sign-in pipeline directly (no OTP)
         android.util.Log.i("LoginActivity", "Mandating legacy WebView sign-in pipeline (OTP disabled).");
@@ -205,10 +240,10 @@ public class LoginActivity extends AppCompatActivity {
             }
             encEditor.apply();
 
-            sharedPreferences.edit()
-                    .putBoolean("isVTOPSignedIn", true)
-                    .putLong("lastRefreshed", System.currentTimeMillis())
-                    .apply();
+            SettingsRepository.recordAuthenticatedUsername(this, username);
+
+            // Native authentication does not necessarily establish the separate VTOP web session.
+            sharedPreferences.edit().putBoolean("isVTOPSignedIn", false).apply();
 
             scheduleLaundryAlarms();
 
@@ -225,8 +260,19 @@ public class LoginActivity extends AppCompatActivity {
             } catch (Exception ignored) {
             }
 
-            android.widget.Toast.makeText(this, "Signed in successfully!", android.widget.Toast.LENGTH_SHORT).show();
-            startMainActivity();
+            com.salmanmalvasi.studentcc.helpers.OfficialOdRepository.getInstance(this)
+                    .refreshForVerifiedSession().observeOn(io.reactivex.rxjava3.android.schedulers.AndroidSchedulers.mainThread())
+                    .subscribe(summary -> {
+                        if (isFinishing() || isDestroyed() || !normalizeLoginAccount(username).equals(SettingsRepository.getAuthorizedUsername(this))) return;
+                        sharedPreferences.edit().putBoolean("isVTOPSignedIn", true)
+                                .putLong("lastRefreshed", System.currentTimeMillis()).apply();
+                        android.widget.Toast.makeText(this, "Signed in successfully!", android.widget.Toast.LENGTH_SHORT).show();
+                        startMainActivity();
+                    }, error -> {
+                        if (isFinishing() || isDestroyed() || !normalizeLoginAccount(username).equals(SettingsRepository.getAuthorizedUsername(this))) return;
+                        // Complete the portal login and its OD step automatically if native cookies are insufficient.
+                        startWebViewSignIn();
+                    });
         } catch (Exception e) {
             android.util.Log.e("LoginActivity", "Error finalizing native sign-in, falling back to WebView", e);
             startWebViewSignIn();
@@ -561,27 +607,15 @@ public class LoginActivity extends AppCompatActivity {
         /*
             Check for updates
          */
-        SettingsRepository.fetchAboutJson(true)
-                .subscribe(new Observer<JSONObject>() {
-                    @Override
-                    public void onSubscribe(@NonNull Disposable d) {
-                        compositeDisposable.add(d);
-                    }
+        boolean openedFromUpdateNotification = FirebaseMessagingHelper.shouldOpenAppUpdateFromIntent(getIntent());
+        if (openedFromUpdateNotification) {
+            FirebaseMessagingHelper.clearAppUpdateExtras(getIntent());
+        }
+        checkForAppUpdate(openedFromUpdateNotification, openedFromUpdateNotification);
+    }
 
-                    @Override
-                    public void onNext(@NonNull JSONObject about) {
-                        pendingUpdate = about;
-                        showAvailableUpdate();
-                    }
-
-                    @Override
-                    public void onError(@NonNull Throwable e) {
-                    }
-
-                    @Override
-                    public void onComplete() {
-                    }
-                });
+    private void checkForAppUpdate(boolean forceRefresh, boolean fromNotification) {
+        AppUpdateCoordinator.checkForUpdate(this, compositeDisposable, updateSession, forceRefresh, fromNotification, null);
     }
 
     private void setupLoginSharingChoice(Bundle savedInstanceState) {
@@ -656,17 +690,18 @@ public class LoginActivity extends AppCompatActivity {
         super.onSaveInstanceState(outState);
     }
 
-    private void showAvailableUpdate() {
-        if (pendingUpdate == null || !GitHubReleaseMetadata.isNewer(pendingUpdate,
-                BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME) || isFinishing() || isDestroyed()
-                || getSupportFragmentManager().isStateSaved()
-                || !getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
-                || getSupportFragmentManager().findFragmentByTag("github_release_update") != null) return;
-        JSONObject update = pendingUpdate;
-        pendingUpdate = null;
-        UpdateDialogFragment.newInstance(update.optString("tagName", update.optString("versionName")),
-                update.optString("releaseNotes", ""), update.optString("downloadUrl"),
-                update.optString("sha256", "")).show(getSupportFragmentManager(), "github_release_update");
+    private boolean showAvailableUpdate() {
+        return AppUpdateCoordinator.showAvailableUpdate(this, updateSession);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (FirebaseMessagingHelper.shouldOpenAppUpdateFromIntent(intent)) {
+            FirebaseMessagingHelper.clearAppUpdateExtras(intent);
+            checkForAppUpdate(true, true);
+        }
     }
 
     @Override

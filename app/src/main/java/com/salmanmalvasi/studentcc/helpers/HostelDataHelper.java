@@ -57,6 +57,22 @@ public class HostelDataHelper {
         return instance;
     }
 
+    /** Clears cached hostel data and closes references on sign-out so a new account starts fresh. */
+    public static synchronized void resetInstance() {
+        if (instance != null) {
+            try {
+                instance.executorService.shutdownNow();
+            } catch (Throwable ignored) {
+            }
+            instance.laundryData.clear();
+            instance.messData.clear();
+            instance.appDatabase = null;
+            instance.laundryScheduleDao = null;
+            instance.messMenuDao = null;
+            instance = null;
+        }
+    }
+
     private void loadHostelDataOfflineFirst() {
         // Load data from database first, then update from API in background
         loadDataFromDatabase();

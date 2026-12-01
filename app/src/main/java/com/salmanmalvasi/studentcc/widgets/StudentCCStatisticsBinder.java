@@ -120,6 +120,11 @@ public final class StudentCCStatisticsBinder {
                     StudentCCSharingManager.SharingState previous = previousSharingState;
                     previousSharingState = state;
                     if (previous == null || course == null) return;
+                    if (previous.enabled != state.enabled || previous.removalPending != state.removalPending
+                            || previous.academicConsentPending != state.academicConsentPending) {
+                        fetch(false);
+                        return;
+                    }
                     boolean finishedBatch = previous.working && !state.working;
                     boolean confirmedRemoval = previous.removalPending && !state.removalPending;
                     boolean recordedWithoutBatch = !state.working
@@ -133,6 +138,11 @@ public final class StudentCCStatisticsBinder {
 
     private void fetch(boolean forceRefresh) {
         if (course == null) return;
+        if (!sharingManager.canViewClassStatistics()) {
+            if (request != null) request.dispose();
+            showState(R.string.class_statistics_sharing_required, false);
+            return;
+        }
         StudentCCClassScope scope;
         try { scope = StudentCCClassScope.fromCourse(course, marksBasis); }
         catch (IllegalArgumentException invalid) { showState(R.string.unicc_missing_class, false); return; }
@@ -146,6 +156,10 @@ public final class StudentCCStatisticsBinder {
     }
 
     private void render(StudentCCStatisticsResult result) {
+        if (!sharingManager.canViewClassStatistics() || result.status == StudentCCStatisticsResult.Status.SHARING_REQUIRED) {
+            showState(R.string.class_statistics_sharing_required, false);
+            return;
+        }
         loading.setVisibility(View.GONE);
         refresh.setEnabled(true);
         if (result.status == StudentCCStatisticsResult.Status.NOT_CONFIGURED) {

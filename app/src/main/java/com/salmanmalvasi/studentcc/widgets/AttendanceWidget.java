@@ -78,4 +78,19 @@ public class AttendanceWidget extends AppWidgetProvider {
         views.setTextViewText(R.id.widget_percentage, "...");
         appWidgetManager.updateAppWidget(appWidgetId, views);
     }
+
+    public static void updateAllWidgets(Context context) {
+        if (context == null) return;
+        try {
+            android.appwidget.AppWidgetManager mgr = android.appwidget.AppWidgetManager.getInstance(context);
+            android.content.ComponentName cn = new android.content.ComponentName(context, AttendanceWidget.class);
+            int[] ids = mgr.getAppWidgetIds(cn);
+            if (ids != null && ids.length > 0) {
+                for (int id : ids) {
+                    updateAppWidget(context, mgr, id);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 }

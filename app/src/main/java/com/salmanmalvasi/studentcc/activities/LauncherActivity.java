@@ -16,17 +16,22 @@ public class LauncherActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        Intent incoming = this.getIntent();
         Intent intent = new Intent();
-        intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
 
-        if (this.getIntent().getExtras() != null) {
-            intent.putExtras(this.getIntent().getExtras());
+        if (incoming != null) {
+            if (incoming.getAction() != null) {
+                intent.setAction(incoming.getAction());
+            }
+            if (incoming.getExtras() != null) {
+                intent.putExtras(incoming.getExtras());
+            }
         }
 
         if (SettingsRepository.isSignedIn(this.getApplicationContext())) {
             intent.setClass(LauncherActivity.this, MainActivity.class);
         } else {
-            SettingsRepository.signOut(this.getApplicationContext());   // Delete old data
             intent.setClass(LauncherActivity.this, LoginActivity.class);
         }
 

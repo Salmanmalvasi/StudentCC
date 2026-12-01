@@ -25,11 +25,16 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import com.salmanmalvasi.studentcc.BuildConfig;
 import com.salmanmalvasi.studentcc.R;
+import com.salmanmalvasi.studentcc.activities.LauncherActivity;
 import com.salmanmalvasi.studentcc.activities.MainActivity;
 import com.salmanmalvasi.studentcc.models.InAppMessage;
 
@@ -38,13 +43,37 @@ import com.salmanmalvasi.studentcc.models.InAppMessage;
  * Handles FCM token management, message processing, and notifications
  */
 public class FirebaseMessagingHelper {
+    public static final String ACTION_APP_UPDATE = "com.salmanmalvasi.studentcc.ACTION_APP_UPDATE";
+    public static final String EXTRA_OPEN_APP_UPDATE = "open_app_update";
+    public static final String EXTRA_FORCE_UPDATE_CHECK = "force_update_check";
+    public static final String EXTRA_UPDATE_TAG_NAME = "update_tag_name";
+    public static final String EXTRA_UPDATE_VERSION_NAME = "update_version_name";
+    public static final String EXTRA_UPDATE_VERSION_CODE = "update_version_code";
+    public static final String UPDATE_TOPIC = "update_notifications";
+    public static final String TEST_UPDATE_TOPIC = "update_notifications_test";
+    public static final String UPDATE_CHANNEL_ID = "update_notifications";
+    public static final String UPDATE_CHANNEL_NAME = "App Updates";
+    public static final int UPDATE_NOTIFICATION_ID = 3001;
+
     private static final String TAG = "FirebaseMessaging";
     private static final String PREF_NAME = "firebase_messaging_prefs";
     private static final String KEY_FCM_TOKEN = "fcm_token";
     private static final String KEY_MESSAGES = "stored_messages";
     private static final String KEY_LAST_TOKEN_REFRESH = "last_token_refresh";
+    private static final String KEY_UPDATE_TOPIC_SUBSCRIBED = "topic_update_notifications_subscribed";
+    private static final String KEY_TEST_UPDATE_TOPIC_OPT_IN = "test_update_notifications_opt_in";
     private static final String CHANNEL_ID = "vtop_notifications";
     private static final String CHANNEL_NAME = "VTOP Notifications";
+
+    public static final class TopicSubscriptionPlan {
+        public final List<String> subscribeTopics;
+        public final List<String> unsubscribeTopics;
+
+        TopicSubscriptionPlan(List<String> subscribeTopics, List<String> unsubscribeTopics) {
+            this.subscribeTopics = Collections.unmodifiableList(subscribeTopics);
+            this.unsubscribeTopics = Collections.unmodifiableList(unsubscribeTopics);
+        }
+    }
 
     private static FirebaseMessagingHelper instance;
     private Context context;
@@ -70,6 +99,8 @@ public class FirebaseMessagingHelper {
      */
     public void initializeMessaging() {
         Log.d(TAG, "🚀 Initializing Firebase Messaging...");
+        ensureUpdateTopicSubscription();
+        syncUpdateTopicSubscriptions();
 
         long lastRefresh = prefs.getLong(KEY_LAST_TOKEN_REFRESH, 0L);
         long refreshIntervalMs = TimeUnit.HOURS.toMillis(6);
@@ -100,9 +131,95 @@ public class FirebaseMessagingHelper {
                             .putLong(KEY_LAST_TOKEN_REFRESH, System.currentTimeMillis())
                             .apply();
 
+                        ensureUpdateTopicSubscription();
+                        syncUpdateTopicSubscriptions();
                         Log.d(TAG, "✅ Firebase Messaging initialization completed!");
                     }
                 });
+    }
+
+    private void ensureUpdateTopicSubscription() {
+        FirebaseMessaging.getInstance().subscribeToTopic(UPDATE_TOPIC)
+                .addOnCompleteListener(task -> {
+                    if (task.isSuccessful()) {
+                        prefs.edit().putBoolean(KEY_UPDATE_TOPIC_SUBSCRIBED, true).apply();
+                        Log.d(TAG, "Subscribed to " + UPDATE_TOPIC);
+                    } else {
+                        Log.w(TAG, "Subscribe to " + UPDATE_TOPIC + " failed", task.getException());
+                    }
+                });
+    }
+
+    public static boolean isReleaseBuildType(String buildType) {
+        return "release".equalsIgnoreCase(buildType == null ? "" : buildType.trim());
+    }
+
+    public static TopicSubscriptionPlan resolveTopicSubscriptionPlan(String buildType, boolean testTopicOptIn) {
+        if (isReleaseBuildType(buildType)) {
+            if (testTopicOptIn) {
+                return new TopicSubscriptionPlan(
+                        Arrays.asList(UPDATE_TOPIC, TEST_UPDATE_TOPIC),
+                        Collections.emptyList()
+                );
+            }
+            return new TopicSubscriptionPlan(
+                    Collections.singletonList(UPDATE_TOPIC),
+                    Collections.singletonList(TEST_UPDATE_TOPIC)
+            );
+        }
+        // Keep debug/qa/local test builds isolated to update_notifications_test.
+        return new TopicSubscriptionPlan(
+                Collections.singletonList(TEST_UPDATE_TOPIC),
+                Collections.singletonList(UPDATE_TOPIC)
+        );
+    }
+
+    public static void setTestUpdateTopicOptIn(Context context, boolean enabled) {
+        if (context == null) return;
+        SettingsRepository.getUpdateStatePreferences(context).edit()
+                .putBoolean(KEY_TEST_UPDATE_TOPIC_OPT_IN, enabled)
+                .apply();
+        getInstance(context).syncUpdateTopicSubscriptions();
+    }
+
+    public static boolean isTestUpdateTopicOptIn(Context context) {
+        if (context == null) return false;
+        return SettingsRepository.getUpdateStatePreferences(context)
+                .getBoolean(KEY_TEST_UPDATE_TOPIC_OPT_IN, false);
+    }
+
+    public void syncUpdateTopicSubscriptions() {
+        TopicSubscriptionPlan plan = resolveTopicSubscriptionPlan(
+                BuildConfig.BUILD_TYPE,
+                isTestUpdateTopicOptIn(context)
+        );
+        FirebaseMessaging messaging = FirebaseMessaging.getInstance();
+        for (String topic : plan.subscribeTopics) {
+            messaging.subscribeToTopic(topic)
+                    .addOnCompleteListener(task -> {
+                        if (task.isSuccessful()) {
+                            if (UPDATE_TOPIC.equals(topic)) {
+                                prefs.edit().putBoolean(KEY_UPDATE_TOPIC_SUBSCRIBED, true).apply();
+                            }
+                            Log.d(TAG, "Subscribed to " + topic);
+                        } else {
+                            Log.w(TAG, "Subscribe to " + topic + " failed", task.getException());
+                        }
+                    });
+        }
+        for (String topic : plan.unsubscribeTopics) {
+            messaging.unsubscribeFromTopic(topic)
+                    .addOnCompleteListener(task -> {
+                        if (task.isSuccessful()) {
+                            if (UPDATE_TOPIC.equals(topic)) {
+                                prefs.edit().putBoolean(KEY_UPDATE_TOPIC_SUBSCRIBED, false).apply();
+                            }
+                            Log.d(TAG, "Unsubscribed from " + topic);
+                        } else {
+                            Log.w(TAG, "Unsubscribe from " + topic + " failed", task.getException());
+                        }
+                    });
+        }
     }
 
     /**
@@ -145,13 +262,23 @@ public class FirebaseMessagingHelper {
      */
     public void handleIncomingMessage(RemoteMessage remoteMessage) {
         Log.d(TAG, "🔄 Processing incoming message...");
-        Map<String, String> data = remoteMessage.getData();
+        Map<String, String> data = remoteMessage.getData() != null
+                ? remoteMessage.getData()
+                : Collections.emptyMap();
+        RemoteMessage.Notification notification = remoteMessage.getNotification();
 
         String messageType = data.get("type");
         String priority = data.get("priority");
-        String title = data.get("title");
-        String body = data.get("body");
-        String actionUrl = extractFirstValidUrl(data);
+        boolean isUpdate = isAppUpdateMessage(data);
+
+        String title = nonEmpty(data.get("title"), notification != null ? notification.getTitle() : null);
+        String body = nonEmpty(data.get("body"), notification != null ? notification.getBody() : null);
+        if (isUpdate) {
+            title = resolveUpdateTitle(data, title);
+            body = resolveUpdateBody(data, body);
+        }
+
+        String actionUrl = isUpdate ? null : extractFirstValidUrl(data);
 
         Log.d(TAG, "📋 Message details - Type: " + messageType + ", Priority: " + priority + ", Title: " + title);
 
@@ -180,11 +307,11 @@ public class FirebaseMessagingHelper {
             Log.w(TAG, "⚠️ Message missing required fields - skipping in-app message creation");
         }
 
-        // Always surface a notification for data messages that include text
-        if (!TextUtils.isEmpty(title) || !TextUtils.isEmpty(body)) {
+        // Surface a notification whenever message text is available
+        if ((title != null && !title.trim().isEmpty()) || (body != null && !body.trim().isEmpty())) {
             showNotification(
-                !TextUtils.isEmpty(title) ? title : context.getString(R.string.app_name),
-                !TextUtils.isEmpty(body) ? body : context.getString(R.string.app_name),
+                title != null && !title.trim().isEmpty() ? title : context.getString(R.string.app_name),
+                body != null && !body.trim().isEmpty() ? body : context.getString(R.string.app_name),
                 data
             );
         }
@@ -417,24 +544,27 @@ public class FirebaseMessagingHelper {
     public void showNotification(String title, String body, Map<String, String> data) {
         Log.d(TAG, "🔔 Creating notification - Title: " + title + ", Body: " + body);
 
+        boolean isUpdate = isAppUpdateMessage(data);
         Intent intent = buildNotificationIntent(data);
 
-        int requestCode = (int) (System.currentTimeMillis() & 0xFFFFFF);
+        int requestCode = isUpdate ? UPDATE_NOTIFICATION_ID : (int) (System.currentTimeMillis() & 0xFFFFFF);
         PendingIntent pendingIntent = PendingIntent.getActivity(
             context,
             requestCode,
             intent,
-            PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        // Create notification channel first
+        // Create notification channels first
         createNotificationChannel();
 
+        String channelId = isUpdate ? UPDATE_CHANNEL_ID : CHANNEL_ID;
         NotificationCompat.Builder notificationBuilder =
-            new NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_update_available) // Use existing icon
+            new NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(R.drawable.ic_update_available)
                 .setContentTitle(title)
                 .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -444,7 +574,7 @@ public class FirebaseMessagingHelper {
             (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
 
         if (notificationManager != null) {
-            int notificationId = (int) System.currentTimeMillis(); // Unique ID
+            int notificationId = isUpdate ? UPDATE_NOTIFICATION_ID : (int) (System.currentTimeMillis() & 0x7FFFFFFF);
             notificationManager.notify(notificationId, notificationBuilder.build());
             Log.d(TAG, "✅ Notification displayed with ID: " + notificationId);
         } else {
@@ -453,25 +583,32 @@ public class FirebaseMessagingHelper {
     }
 
     /**
-     * Create notification channel for Android O and above
+     * Create notification channels for Android O and above
      */
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Log.d(TAG, "📺 Creating notification channel: " + CHANNEL_ID);
-            NotificationChannel channel = new NotificationChannel(
-                CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH
-            );
-            channel.setDescription("Notifications for VTOP app updates and announcements");
-            channel.enableLights(true);
-            channel.enableVibration(true);
-
+            Log.d(TAG, "📺 Creating notification channels: " + CHANNEL_ID + ", " + UPDATE_CHANNEL_ID);
             NotificationManager notificationManager =
                 context.getSystemService(NotificationManager.class);
             if (notificationManager != null) {
-                notificationManager.createNotificationChannel(channel);
-                Log.d(TAG, "✅ Notification channel created successfully");
+                NotificationChannel generalChannel = new NotificationChannel(
+                    CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH
+                );
+                generalChannel.setDescription("Notifications for VTOP app announcements and alerts");
+                generalChannel.enableLights(true);
+                generalChannel.enableVibration(true);
+                notificationManager.createNotificationChannel(generalChannel);
+
+                NotificationChannel updateChannel = new NotificationChannel(
+                    UPDATE_CHANNEL_ID, UPDATE_CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH
+                );
+                updateChannel.setDescription("Notifications when a new StudentCC version is released");
+                updateChannel.enableLights(true);
+                updateChannel.enableVibration(true);
+                notificationManager.createNotificationChannel(updateChannel);
+                Log.d(TAG, "✅ Notification channels created successfully");
             } else {
-                Log.e(TAG, "❌ NotificationManager is null - cannot create channel");
+                Log.e(TAG, "❌ NotificationManager is null - cannot create channels");
             }
         }
     }
@@ -578,6 +715,10 @@ public class FirebaseMessagingHelper {
     }
 
     private Intent buildNotificationIntent(Map<String, String> data) {
+        if (isAppUpdateMessage(data)) {
+            return buildAppUpdateLaunchIntent(context, data);
+        }
+
         String targetUrl = extractFirstValidUrl(data);
 
         if (!TextUtils.isEmpty(targetUrl)) {
@@ -587,8 +728,8 @@ public class FirebaseMessagingHelper {
             return browserIntent;
         }
 
-        Intent defaultIntent = new Intent(context, MainActivity.class);
-        defaultIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        Intent defaultIntent = new Intent(context, LauncherActivity.class);
+        defaultIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
 
         if (data != null) {
             for (Map.Entry<String, String> entry : data.entrySet()) {
@@ -599,7 +740,103 @@ public class FirebaseMessagingHelper {
         return defaultIntent;
     }
 
-    private String extractFirstValidUrl(Map<String, String> data) {
+    public static Intent buildAppUpdateLaunchIntent(Context context, Map<String, String> data) {
+        Intent intent = new Intent(context, LauncherActivity.class);
+        intent.setAction(ACTION_APP_UPDATE);
+        intent.putExtra(EXTRA_OPEN_APP_UPDATE, true);
+        intent.putExtra(EXTRA_FORCE_UPDATE_CHECK, true);
+        if (data != null) {
+            String tagName = data.get("tag_name");
+            if (tagName != null && !tagName.trim().isEmpty()) {
+                intent.putExtra(EXTRA_UPDATE_TAG_NAME, tagName.trim());
+            }
+            String versionName = data.get("version_name");
+            if (versionName != null && !versionName.trim().isEmpty()) {
+                intent.putExtra(EXTRA_UPDATE_VERSION_NAME, versionName.trim());
+            }
+            String versionCode = data.get("version_code");
+            if (versionCode != null && !versionCode.trim().isEmpty()) {
+                intent.putExtra(EXTRA_UPDATE_VERSION_CODE, versionCode.trim());
+            }
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return intent;
+    }
+
+    public static boolean isAppUpdateMessage(Map<String, String> data) {
+        if (data == null || data.isEmpty()) {
+            return false;
+        }
+        String type = data.get("type");
+        if (type != null) {
+            String normalized = type.trim().toLowerCase(Locale.ROOT);
+            if ("app_update".equals(normalized)
+                    || "update_available".equals(normalized)
+                    || "update_required".equals(normalized)) {
+                return true;
+            }
+        }
+        String action = data.get("action");
+        if (action != null && "open_app_update".equalsIgnoreCase(action.trim())) {
+            return true;
+        }
+        String clickAction = data.get("click_action");
+        return clickAction != null && ACTION_APP_UPDATE.equals(clickAction.trim());
+    }
+
+    public static boolean shouldOpenAppUpdateFromIntent(Intent intent) {
+        if (intent == null) return false;
+        return shouldOpenAppUpdate(
+                intent.getAction(),
+                intent.getBooleanExtra(EXTRA_OPEN_APP_UPDATE, false),
+                intent.getBooleanExtra(EXTRA_FORCE_UPDATE_CHECK, false)
+        );
+    }
+
+    public static boolean shouldOpenAppUpdate(String action, boolean openExtra, boolean forceExtra) {
+        return ACTION_APP_UPDATE.equals(action) || openExtra || forceExtra;
+    }
+
+    public static void clearAppUpdateExtras(Intent intent) {
+        if (intent == null) return;
+        if (ACTION_APP_UPDATE.equals(intent.getAction())) {
+            intent.setAction(null);
+        }
+        intent.removeExtra(EXTRA_OPEN_APP_UPDATE);
+        intent.removeExtra(EXTRA_FORCE_UPDATE_CHECK);
+    }
+
+    public static String resolveUpdateTitle(Map<String, String> data, String fallbackTitle) {
+        if (fallbackTitle != null && !fallbackTitle.trim().isEmpty()) {
+            return fallbackTitle.trim();
+        }
+        String versionName = data == null ? null : data.get("version_name");
+        if (versionName != null && !versionName.trim().isEmpty()) {
+            String clean = versionName.trim().replaceFirst("^[vV]", "");
+            return "StudentCC v" + clean + " Available!";
+        }
+        return "StudentCC Update Available!";
+    }
+
+    public static String resolveUpdateBody(Map<String, String> data, String fallbackBody) {
+        if (fallbackBody != null && !fallbackBody.trim().isEmpty()) {
+            return fallbackBody.trim();
+        }
+        String versionName = data == null ? null : data.get("version_name");
+        if (versionName != null && !versionName.trim().isEmpty()) {
+            String clean = versionName.trim().replaceFirst("^[vV]", "");
+            return "A new version of StudentCC (v" + clean + ") is available. Update now to get the latest features, improvements and bug fixes.";
+        }
+        return "A new version of StudentCC is available. Update now to get the latest features, improvements and bug fixes.";
+    }
+
+    private static String nonEmpty(String primary, String secondary) {
+        if (primary != null && !primary.trim().isEmpty()) return primary;
+        if (secondary != null && !secondary.trim().isEmpty()) return secondary;
+        return null;
+    }
+
+    public static String extractFirstValidUrl(Map<String, String> data) {
         if (data == null || data.isEmpty()) {
             return null;
         }
@@ -616,14 +853,15 @@ public class FirebaseMessagingHelper {
         return null;
     }
 
-    private boolean isValidHttpUrl(String candidate) {
-        if (TextUtils.isEmpty(candidate)) {
+    private static boolean isValidHttpUrl(String candidate) {
+        if (candidate == null || candidate.trim().isEmpty()) {
             return false;
         }
 
         try {
-            Uri uri = Uri.parse(candidate.trim());
-            String scheme = uri.getScheme();
+            String trimmed = candidate.trim();
+            Uri uri = Uri.parse(trimmed);
+            String scheme = uri != null ? uri.getScheme() : new java.net.URI(trimmed).getScheme();
             return scheme != null && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme));
         } catch (Exception e) {
             Log.w(TAG, "Invalid URL supplied for notification: " + candidate, e);

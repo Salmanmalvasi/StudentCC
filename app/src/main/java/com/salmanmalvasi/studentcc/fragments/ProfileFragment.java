@@ -237,7 +237,8 @@ public class ProfileFragment extends Fragment {
                     "Home Screen Widgets",
                     "Add timetable or attendance widget to your home screen",
                     context -> {
-                        if (!isAdded()) return;
+                        if (!isAdded())
+                            return;
                         com.salmanmalvasi.studentcc.helpers.WidgetHelper.showWidgetPickerDialog(requireContext());
                     })
     };
@@ -440,8 +441,13 @@ public class ProfileFragment extends Fragment {
                                 .setPositiveButton(R.string.sign_out, (dialogInterface, i) -> {
                                     if (!isAdded())
                                         return;
+                                    com.salmanmalvasi.studentcc.helpers.FirebaseAnalyticsHelper
+                                            .trackLogout(requireContext());
                                     SettingsRepository.signOut(requireContext());
-                                    requireActivity().startActivity(new Intent(requireContext(), LoginActivity.class));
+                                    Intent loginIntent = new Intent(requireContext(), LoginActivity.class);
+                                    loginIntent
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                                    requireActivity().startActivity(loginIntent);
                                     requireActivity().finish();
                                 })
                                 .setTitle(R.string.sign_out)
@@ -541,8 +547,10 @@ public class ProfileFragment extends Fragment {
 
     @Override
     public void onDestroyView() {
-        if (sharingAdapter != null) sharingAdapter.release();
-        if (sharingRecycler != null) sharingRecycler.setAdapter(null);
+        if (sharingAdapter != null)
+            sharingAdapter.release();
+        if (sharingRecycler != null)
+            sharingRecycler.setAdapter(null);
         sharingAdapter = null;
         sharingRecycler = null;
         super.onDestroyView();
@@ -597,12 +605,25 @@ public class ProfileFragment extends Fragment {
             return;
         }
 
-        String[] semesters = availableSemesters.split(",");
+        String[] rawSemesters = availableSemesters.split(",");
+        java.util.List<String> cleaned = new java.util.ArrayList<>();
+        for (String s : rawSemesters) {
+            if (s != null && !s.trim().isEmpty()) {
+                cleaned.add(s.trim());
+            }
+        }
+        if (cleaned.isEmpty()) {
+            Toast.makeText(requireContext(), "No semesters available. Please sync data first.", Toast.LENGTH_SHORT)
+                    .show();
+            return;
+        }
+        String[] semesters = cleaned.toArray(new String[0]);
         final int[] checkedItem = { 0 };
 
         // Find current semester index
+        String currentTrimmed = currentSemester != null ? currentSemester.trim() : "";
         for (int i = 0; i < semesters.length; i++) {
-            if (semesters[i].equals(currentSemester)) {
+            if (semesters[i].equalsIgnoreCase(currentTrimmed)) {
                 checkedItem[0] = i;
                 break;
             }
@@ -617,11 +638,13 @@ public class ProfileFragment extends Fragment {
                 .setPositiveButton(R.string.select, (dialog, which) -> {
                     String selectedSemester = semesters[checkedItem[0]];
 
-                    // Save the selected semester
-                    sharedPreferences.edit().putString("semester", selectedSemester).apply();
+                    boolean changed = SettingsRepository.switchSemester(requireContext(), selectedSemester);
+                    getParentFragmentManager().setFragmentResult("dataUpdated", new Bundle());
 
-                    // Show confirmation and suggest sync
-                    Toast.makeText(requireContext(), "Semester changed to: " + selectedSemester, Toast.LENGTH_SHORT)
+                    Toast.makeText(requireContext(),
+                            changed ? "Semester changed to: " + selectedSemester
+                                    : "Current semester: " + selectedSemester,
+                            Toast.LENGTH_SHORT)
                             .show();
 
                     new MaterialAlertDialogBuilder(requireContext())

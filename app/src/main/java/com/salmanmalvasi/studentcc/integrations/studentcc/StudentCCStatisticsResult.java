@@ -1,7 +1,7 @@
 package com.salmanmalvasi.studentcc.integrations.studentcc;
 
 public final class StudentCCStatisticsResult {
-    public enum Status { AVAILABLE, INSUFFICIENT_DATA, NOT_CONFIGURED, UNAVAILABLE, INVALID_REQUEST }
+    public enum Status { AVAILABLE, INSUFFICIENT_DATA, NOT_CONFIGURED, UNAVAILABLE, INVALID_REQUEST, SHARING_REQUIRED }
     public enum Source { NETWORK, CACHE, STALE_CACHE, NONE }
     public final Status status;
     public final Source source;
