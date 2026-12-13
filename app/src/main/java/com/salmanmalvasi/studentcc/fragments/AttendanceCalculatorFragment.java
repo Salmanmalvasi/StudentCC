@@ -24,6 +24,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.chip.Chip;
@@ -240,7 +241,7 @@ public class AttendanceCalculatorFragment extends Fragment {
         MaterialButton btnViewSimulatedClasses = view.findViewById(R.id.btn_view_simulated_classes);
         MaterialButton btnClearSimulation = view.findViewById(R.id.btn_clear_simulation);
         if (btnViewSimulatedClasses != null) {
-            btnViewSimulatedClasses.setOnClickListener(v -> revealSimulatedClasses());
+            btnViewSimulatedClasses.setOnClickListener(v -> showSimulatedAttendanceOnHome());
         }
         if (btnClearSimulation != null) {
             btnClearSimulation.setOnClickListener(v -> clearSimulation());
@@ -410,32 +411,34 @@ public class AttendanceCalculatorFragment extends Fragment {
     }
 
     private void setupOverviewAndCourses() {
-        SharedPreferences sp = SettingsRepository.getSharedPreferences(requireContext());
+        Context context = requireContext();
+        Context appContext = context.getApplicationContext();
+        SharedPreferences sp = SettingsRepository.getSharedPreferences(context);
         int totalOverall = sp.getInt("totalClasses", 0);
         int attendedOverall = sp.getInt("attendedClasses", 0);
 
         if (courseSpinnerAdapter == null) {
             courseItemList.clear();
             courseItemList.add(new CourseItem("ALL", "Overall (All Courses)", "ALL", attendedOverall, totalOverall, false));
-            courseSpinnerAdapter = new ArrayAdapter<>(requireContext(), android.R.layout.simple_spinner_dropdown_item,
+            courseSpinnerAdapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item,
                     courseItemList);
             spinnerCourses.setAdapter(courseSpinnerAdapter);
         }
 
         if (singleSkipCourseAdapter == null && spinnerSingleSkipCourse != null) {
-            singleSkipCourseAdapter = new ArrayAdapter<>(requireContext(), android.R.layout.simple_spinner_dropdown_item,
+            singleSkipCourseAdapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item,
                     courseItemList);
             spinnerSingleSkipCourse.setAdapter(singleSkipCourseAdapter);
         }
 
         disposables.add(
                 Single.fromCallable(() -> {
-                    AcademicSnapshot snapshot = new AcademicRepository(requireContext()).read();
+                    AcademicSnapshot snapshot = new AcademicRepository(appContext).read();
                     AcademicRepository.Scope scope = new AcademicRepository.Scope(snapshot.account, snapshot.semester);
-                    ScheduleRepository.Overrides overrides = new ScheduleOverrideRepository(requireContext()).read(scope);
+                    ScheduleRepository.Overrides overrides = new ScheduleOverrideRepository(appContext).read(scope);
                     ScheduleRepository schedule = new ScheduleRepository(snapshot, overrides);
                     AttendanceSimulation.Overlay simOverlay = AttendanceSimulation.evaluate(
-                            snapshot, schedule, new PlanRepository(requireContext()).read(scope));
+                            snapshot, schedule, new PlanRepository(appContext).read(scope));
                     return new Object[] { snapshot, schedule, simOverlay };
                 })
                         .subscribeOn(Schedulers.io())
@@ -698,11 +701,13 @@ public class AttendanceCalculatorFragment extends Fragment {
     }
 
     private void loadSemesterEndForecast() {
+        // The forecast may still be running when the calculator closes.
+        Context appContext = requireContext().getApplicationContext();
         disposables.add(
                 Single.fromCallable(() -> {
                     SkipAdvisorEngine.SemesterProjection projection =
-                            new SkipAdvisorEngine(requireContext()).calculateSemesterEndProjection();
-                    AttendanceSimulation.Overlay simOverlay = AttendanceSimulation.load(requireContext());
+                            new SkipAdvisorEngine(appContext).calculateSemesterEndProjection();
+                    AttendanceSimulation.Overlay simOverlay = AttendanceSimulation.load(appContext);
                     return new Object[] { projection, simOverlay };
                 })
                         .subscribeOn(Schedulers.io())
@@ -1098,12 +1103,13 @@ public class AttendanceCalculatorFragment extends Fragment {
         coursePreview.removeAllViews();
 
         final boolean skipOnePerDay = chipLeaveOnePerDay != null && chipLeaveOnePerDay.isChecked();
+        Context appContext = requireContext().getApplicationContext();
 
         disposables.add(
                 Single.fromCallable(() -> {
-                    AcademicSnapshot snapshot = new AcademicRepository(requireContext()).read();
+                    AcademicSnapshot snapshot = new AcademicRepository(appContext).read();
                     AcademicRepository.Scope scope = new AcademicRepository.Scope(snapshot.account, snapshot.semester);
-                    ScheduleRepository.Overrides overrides = new ScheduleOverrideRepository(requireContext()).read(scope);
+                    ScheduleRepository.Overrides overrides = new ScheduleOverrideRepository(appContext).read(scope);
                     ScheduleRepository schedule = new ScheduleRepository(snapshot, overrides);
 
                     List<ScheduleRepository.Session> allSessions = schedule.between(from, to);
@@ -1246,6 +1252,7 @@ public class AttendanceCalculatorFragment extends Fragment {
         final LocalDate to = endDate;
         final String mode = chipLeaveOnePerDay != null && chipLeaveOnePerDay.isChecked() ? "Dates (1/day)" : "Dates";
         final List<ScheduleRepository.Session> sessions = new ArrayList<>(lastPlannedSessions);
+        Context appContext = requireContext().getApplicationContext();
 
         activeSimulatedAbsences.clear();
         for (ScheduleRepository.Session session : lastPlannedSessions) {
@@ -1258,17 +1265,15 @@ public class AttendanceCalculatorFragment extends Fragment {
         disposables.add(
                 io.reactivex.rxjava3.core.Completable.fromAction(() ->
                         AttendanceSimulation.saveCalculatorPreview(
-                                requireContext(), snapshot, from, to, mode, sessions))
+                                appContext, snapshot, from, to, mode, sessions))
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(() -> {
                             if (!isAdded()) return;
-                            requireContext().sendBroadcast(
-                                    new Intent("DATA_UPDATED").setPackage(requireContext().getPackageName()));
-                            refreshAllData();
-                            revealSimulatedClasses();
-                            Toast.makeText(requireContext(),
-                                    "Showing simulated attendance in your classes (official VTOP unchanged).",
+                            com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(appContext);
+                            showSimulatedAttendanceOnHome();
+                            Toast.makeText(appContext,
+                                    "Simulated attendance is on your home schedule. Official VTOP is unchanged.",
                                     Toast.LENGTH_LONG).show();
                         }, error -> {
                             if (isAdded()) {
@@ -1280,9 +1285,10 @@ public class AttendanceCalculatorFragment extends Fragment {
     }
 
     private void clearSimulation() {
+        Context appContext = requireContext().getApplicationContext();
         disposables.add(
                 io.reactivex.rxjava3.core.Completable.fromAction(() ->
-                        AttendanceSimulation.clearActivePlans(requireContext()))
+                        AttendanceSimulation.clearActivePlans(appContext))
                         .subscribeOn(Schedulers.io())
                         .observeOn(AndroidSchedulers.mainThread())
                         .subscribe(() -> {
@@ -1310,17 +1316,18 @@ public class AttendanceCalculatorFragment extends Fragment {
                 : "View course-wise max attendance ▼");
     }
 
-    private void revealSimulatedClasses() {
-        setCourseForecastsExpanded(true);
-        if (scrollView != null && cardSemesterProjection != null) {
-            scrollView.post(() -> {
-                View target = (cardActiveSimulation != null
-                        && cardActiveSimulation.getVisibility() == View.VISIBLE)
-                        ? cardActiveSimulation
-                        : cardSemesterProjection;
-                scrollView.smoothScrollTo(0, Math.max(0, target.getTop()));
-            });
+    /**
+     * Closes the calculator so the home timetable is visible. Home reloads the saved
+     * simulation overlay and draws the simulated percentage on each class card.
+     */
+    private void showSimulatedAttendanceOnHome() {
+        if (!isAdded()) return;
+        FragmentManager fragmentManager = getParentFragmentManager();
+        if (!fragmentManager.isStateSaved()) {
+            fragmentManager.popBackStack();
         }
+        Context context = requireContext();
+        context.sendBroadcast(new Intent("DATA_UPDATED").setPackage(context.getPackageName()));
     }
 
     private void updateActiveSimulationCard(AttendanceSimulation.Overlay simOverlay) {

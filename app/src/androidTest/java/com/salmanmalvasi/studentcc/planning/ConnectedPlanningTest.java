@@ -8,10 +8,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.view.View;
 import android.widget.Spinner;
+import android.widget.TextView;
 import androidx.test.core.app.*;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.salmanmalvasi.studentcc.R;
+import com.salmanmalvasi.studentcc.activities.MainActivity;
+import com.salmanmalvasi.studentcc.fragments.AttendanceCalculatorFragment;
 import com.salmanmalvasi.studentcc.helpers.*;
 import com.salmanmalvasi.studentcc.models.*;
 import java.time.*;
@@ -268,6 +271,65 @@ public class ConnectedPlanningTest {
                 && Integer.valueOf(80).equals(component.attended);
           });
     }
+  }
+
+  @Test
+  public void seeSimulatedClassesReturnsToTimetableAndShowsSavedProjection() throws Exception {
+    day = LocalDate.now(AcademicSnapshot.CAMPUS_ZONE);
+    seedScope(scope, 70, 75);
+    AcademicSnapshot snapshot = new AcademicRepository(context).read();
+    ScheduleRepository schedule =
+        new ScheduleRepository(snapshot, new ScheduleOverrideRepository(context).read(scope));
+    List<ScheduleRepository.Session> sessions = schedule.onDate(day);
+    assertFalse(sessions.isEmpty());
+    ScheduleRepository.Session missed = sessions.get(0);
+    AttendanceSimulation.saveCalculatorPreview(
+        context, snapshot, day, day, "Dates", Collections.singletonList(missed));
+    assertTrue(AttendanceSimulation.load(context).isActive());
+
+    try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+      scenario.onActivity(activity -> {
+        View calculator = activity.findViewById(R.id.chip_attendance_calc);
+        assertNotNull(calculator);
+        assertTrue(calculator.performClick());
+        activity.getSupportFragmentManager().executePendingTransactions();
+      });
+
+      awaitView(scenario, R.id.btn_view_simulated_classes, View::isShown);
+      scenario.onActivity(activity -> {
+        AttendanceCalculatorFragment calculator = (AttendanceCalculatorFragment) activity
+            .getSupportFragmentManager().findFragmentById(android.R.id.content);
+        assertNotNull(calculator);
+        calculator.refreshAllData();
+        assertTrue(activity.findViewById(R.id.btn_view_simulated_classes).performClick());
+        activity.getSupportFragmentManager().executePendingTransactions();
+        assertEquals(0, activity.getSupportFragmentManager().getBackStackEntryCount());
+      });
+
+      String expected = (7500 / (100 + missed.units)) + "%";
+      awaitView(scenario, R.id.text_view_schedule_attendance,
+          badge -> badge.isShown() && expected.contentEquals(((TextView) badge).getText()));
+      for (Attendance attendance : database.attendanceDao().getAll().blockingGet()) {
+        assertEquals(Integer.valueOf(75), attendance.attended);
+        assertEquals(Integer.valueOf(100), attendance.total);
+      }
+    }
+  }
+
+  private void awaitView(
+      ActivityScenario<MainActivity> scenario, int viewId, java.util.function.Predicate<View> check)
+      throws InterruptedException {
+    long until = android.os.SystemClock.uptimeMillis() + 10000;
+    java.util.concurrent.atomic.AtomicBoolean ready = new java.util.concurrent.atomic.AtomicBoolean();
+    while (android.os.SystemClock.uptimeMillis() < until) {
+      scenario.onActivity(activity -> {
+        View view = activity.findViewById(viewId);
+        ready.set(view != null && check.test(view));
+      });
+      if (ready.get()) return;
+      Thread.sleep(100);
+    }
+    fail("Expected view state for " + context.getResources().getResourceEntryName(viewId));
   }
 
   @Test

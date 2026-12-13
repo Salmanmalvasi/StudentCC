@@ -37,8 +37,13 @@ public class StatsCarouselAdapter extends RecyclerView.Adapter<StatsCarouselAdap
             return;
         }
         StatsItem current = statsList.get(position);
-        statsList.set(position, new StatsItem(current.getIconResId(), value, subtitle != null ? subtitle : current.getLabel()));
-        notifyItemChanged(position);
+        String newValue = value != null ? value : "";
+        String newLabel = subtitle != null ? subtitle : current.getLabel();
+        if (newValue.equals(current.getValue()) && newLabel.equals(current.getLabel())) {
+            return;
+        }
+        statsList.set(position, new StatsItem(current.getIconResId(), newValue, newLabel));
+        notifyItemChanged(position, "stat_update");
     }
 
     public void setOnStatClickListener(OnStatClickListener listener) {
@@ -53,7 +58,17 @@ public class StatsCarouselAdapter extends RecyclerView.Adapter<StatsCarouselAdap
     }
 
     @Override
+    public void onBindViewHolder(@NonNull StatsViewHolder holder, int position, @NonNull List<Object> payloads) {
+        if (!payloads.isEmpty()) {
+            holder.bind(statsList.get(position), position);
+            return;
+        }
+        onBindViewHolder(holder, position);
+    }
+
+    @Override
     public void onBindViewHolder(@NonNull StatsViewHolder holder, int position) {
+        holder.itemView.animate().cancel();
         holder.bind(statsList.get(position), position);
 
         // Dynamic scale pop entrance
@@ -68,6 +83,15 @@ public class StatsCarouselAdapter extends RecyclerView.Adapter<StatsCarouselAdap
                 .setStartDelay(position * 40L)
                 .setInterpolator(new android.view.animation.OvershootInterpolator(1.2f))
                 .start();
+    }
+
+    @Override
+    public void onViewRecycled(@NonNull StatsViewHolder holder) {
+        super.onViewRecycled(holder);
+        holder.itemView.animate().cancel();
+        holder.itemView.setAlpha(1f);
+        holder.itemView.setScaleX(1f);
+        holder.itemView.setScaleY(1f);
     }
 
     @Override

@@ -148,6 +148,7 @@ public class SkipAdvisorFragment extends Fragment {
         recyclerView.setLayoutManager(new LinearLayoutManager(getContext()));
         adapter = new SkipAdapter(recommendations, currentOverallThreshold);
         recyclerView.setAdapter(adapter);
+        loadCatLockContextForAdvisor();
 
         // Setup Calculate button
         calculateButton.setOnClickListener(v -> {
@@ -333,6 +334,102 @@ public class SkipAdvisorFragment extends Fragment {
         compositeDisposable.dispose();
     }
 
+    private void loadCatLockContextForAdvisor() {
+        if (getContext() == null) return;
+        android.content.Context ctx = getContext().getApplicationContext();
+        android.content.SharedPreferences prefs = com.salmanmalvasi.studentcc.helpers.SettingsRepository.getSharedPreferences(ctx);
+        com.salmanmalvasi.studentcc.helpers.AppDatabase db = com.salmanmalvasi.studentcc.helpers.AppDatabase.getInstance(ctx);
+
+        compositeDisposable.add(io.reactivex.rxjava3.core.Single.fromCallable(() -> {
+            float cgpa = prefs.getFloat("cgpa", 0f);
+            boolean cgpaExempt = com.salmanmalvasi.studentcc.planning.CatLockCalculator.isCgpaExempt(cgpa);
+
+            long nowMs = System.currentTimeMillis();
+            long customMs = prefs.getLong("cat_lock_custom_date_ms", 0L);
+            java.util.Calendar catStart = null;
+            if (customMs > nowMs - 24L * 60 * 60 * 1000) {
+                catStart = java.util.Calendar.getInstance();
+                catStart.setTimeInMillis(customMs);
+            } else {
+                try {
+                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CatDateInfo fromCal =
+                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.findNextCatFromCalendar(
+                                    db.calendarEventDao().getAll().blockingGet(), java.util.Calendar.getInstance());
+                    if (fromCal != null) catStart = fromCal.catStart;
+                } catch (Exception ignored) {
+                }
+                if (catStart == null) {
+                    try {
+                        long earliest = Long.MAX_VALUE;
+                        for (com.salmanmalvasi.studentcc.models.Exam ex : db.examsDao().getExams().blockingGet()) {
+                            if (ex.startTime != null && ex.startTime > nowMs && ex.title != null) {
+                                String up = ex.title.toUpperCase(Locale.US);
+                                if ((up.contains("CAT") || up.contains("FAT")) && ex.startTime < earliest) {
+                                    earliest = ex.startTime;
+                                }
+                            }
+                        }
+                        if (earliest != Long.MAX_VALUE) {
+                            catStart = java.util.Calendar.getInstance();
+                            catStart.setTimeInMillis(earliest);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> budgetMap = new java.util.HashMap<>();
+            if (catStart != null) {
+                java.util.Calendar lockDate = com.salmanmalvasi.studentcc.planning.CatLockCalculator.computeLockDate(catStart);
+                java.util.Calendar startFrom = java.util.Calendar.getInstance();
+                startFrom.add(java.util.Calendar.DAY_OF_YEAR, 1);
+
+                java.util.Map<String, java.util.Map<Integer, Integer>> schedByCode = new java.util.HashMap<>();
+                for (int day = java.util.Calendar.SUNDAY; day <= java.util.Calendar.SATURDAY; day++) {
+                    try {
+                        for (com.salmanmalvasi.studentcc.models.Timetable.AllData slot : db.timetableDao().get(day).blockingGet()) {
+                            if (slot.courseCode == null) continue;
+                            String code = slot.courseCode.trim();
+                            java.util.Map<Integer, Integer> perDay = schedByCode.get(code);
+                            if (perDay == null) {
+                                perDay = new java.util.HashMap<>();
+                                schedByCode.put(code, perDay);
+                            }
+                            Integer prev = perDay.get(day);
+                            perDay.put(day, (prev == null ? 0 : prev) + 1);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                java.util.Map<Integer, com.salmanmalvasi.studentcc.models.Attendance> attByCourse = new java.util.HashMap<>();
+                for (com.salmanmalvasi.studentcc.models.Attendance a : db.attendanceDao().getAll().blockingGet()) {
+                    attByCourse.put(a.courseId, a);
+                }
+                for (com.salmanmalvasi.studentcc.models.Course c : db.coursesDao().getAllCourses().blockingGet()) {
+                    com.salmanmalvasi.studentcc.models.Attendance att = attByCourse.get(c.id);
+                    if (att == null || c.code == null) continue;
+                    String code = c.code.trim();
+                    int tillLock = com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                            .countClassesBetween(startFrom, lockDate, schedByCode.get(code));
+                    budgetMap.put(code, com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                            .calculateCourseBudget(att.attended, att.total, tillLock, 75.0));
+                }
+            }
+            return new Object[]{cgpaExempt, budgetMap};
+        })
+                .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io())
+                .observeOn(io.reactivex.rxjava3.android.schedulers.AndroidSchedulers.mainThread())
+                .subscribe(res -> {
+                    if (!isAdded() || adapter == null) return;
+                    @SuppressWarnings("unchecked")
+                    java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> map =
+                            (java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget>) res[1];
+                    adapter.setCatLockContext((Boolean) res[0], map);
+                }, err -> {
+                }));
+    }
+
     /**
      * RecyclerView Adapter for Day-Grouped Skip Recommendations
      */
@@ -340,12 +437,22 @@ public class SkipAdvisorFragment extends Fragment {
 
         private List<SkipRecommendation> recommendations;
         private double overallThreshold;
+        private boolean cgpaExempt = false;
+        private java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> catBudgets =
+                java.util.Collections.emptyMap();
         private SimpleDateFormat dateFormat = new SimpleDateFormat("EEEE, MMM dd", Locale.ENGLISH);
         private SimpleDateFormat timeFormat = new SimpleDateFormat("h:mm a", Locale.ENGLISH);
 
         SkipAdapter(List<SkipRecommendation> recommendations, double overallThreshold) {
             this.recommendations = recommendations;
             this.overallThreshold = overallThreshold;
+        }
+
+        void setCatLockContext(boolean cgpaExempt,
+                               java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> catBudgets) {
+            this.cgpaExempt = cgpaExempt;
+            this.catBudgets = catBudgets != null ? catBudgets : java.util.Collections.emptyMap();
+            notifyDataSetChanged();
         }
 
         void setOverallThreshold(double overallThreshold) {
@@ -436,29 +543,46 @@ public class SkipAdvisorFragment extends Fragment {
             }
 
             // Overall attendance impact
-            holder.overallImpact.setText(String.format(Locale.ENGLISH,
-                    "Overall: %.1f%% → %.1f%% %s",
-                    rec.currentOverall, rec.overallAfterSkip,
-                    rec.overallAfterSkip >= overallThreshold ? "✅" : "❌"));
+            if (cgpaExempt) {
+                holder.overallImpact.setText(String.format(Locale.ENGLISH,
+                        "Overall: %.1f%% → %.1f%% · Exempted (9+ CGPA) ✅",
+                        rec.currentOverall, rec.overallAfterSkip));
+            } else {
+                holder.overallImpact.setText(String.format(Locale.ENGLISH,
+                        "Overall: %.1f%% → %.1f%% %s",
+                        rec.currentOverall, rec.overallAfterSkip,
+                        rec.overallAfterSkip >= overallThreshold ? "✅" : "❌"));
+            }
 
             // Subject impacts in expandable section
             holder.subjectImpactsContainer.removeAllViews();
             if (rec.subjectImpacts != null) {
                 for (SkipRecommendation.SubjectImpact impact : rec.subjectImpacts) {
                     TextView impactView = new TextView(holder.itemView.getContext());
+                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget catBudget =
+                            impact.courseCode != null ? catBudgets.get(impact.courseCode.trim()) : null;
+                    String catSuffix = "";
+                    if (cgpaExempt) {
+                        catSuffix = " · Exempted (9+ CGPA)";
+                    } else if (catBudget != null) {
+                        catSuffix = String.format(Locale.ENGLISH,
+                                " · CAT lock: %d left, can miss %d",
+                                catBudget.classesTillLock, catBudget.canMissTillLock);
+                    }
                     String impactText = String.format(Locale.ENGLISH,
-                            "%s: %.1f%% → %.1f%% %s",
+                            "%s: %.1f%% → %.1f%% %s%s",
                             impact.courseCode,
                             impact.currentAttendance,
                             impact.afterSkipAttendance,
-                            impact.isSafe ? "✅" : "❌");
+                            (cgpaExempt || impact.isSafe) ? "✅" : "❌",
+                            catSuffix);
                     impactView.setText(impactText);
                     impactView.setTextSize(13);
                     // Use same color as date header text for base, with status colors
                     TypedValue baseColorValue = new TypedValue();
                     holder.itemView.getContext().getTheme().resolveAttribute(R.attr.colorOnSurface, baseColorValue, true);
                     // Keep status colors but ensure visibility
-                    if (impact.isSafe) {
+                    if (cgpaExempt || impact.isSafe) {
                         impactView.setTextColor(ContextCompat.getColor(holder.itemView.getContext(), R.color.attendance_high));
                     } else {
                         impactView.setTextColor(ContextCompat.getColor(holder.itemView.getContext(), R.color.attendance_low));

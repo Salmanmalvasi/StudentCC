@@ -16,6 +16,9 @@ public class FirebaseConfigHelper {
     private static final String TAG = "FirebaseConfigHelper";
     private static FirebaseRemoteConfig remoteConfig;
     private static final long CACHE_EXPIRATION = 3600; // 1 hour
+    private static final Object FETCH_LOCK = new Object();
+    private static boolean fetchInFlight = false;
+    private static final java.util.List<Runnable> pendingCallbacks = new java.util.ArrayList<>();
 
     /**
      * Initialize Firebase Remote Config
@@ -65,6 +68,16 @@ public class FirebaseConfigHelper {
             return;
         }
 
+        synchronized (FETCH_LOCK) {
+            if (onComplete != null) {
+                pendingCallbacks.add(onComplete);
+            }
+            if (fetchInFlight && !forceRefresh) {
+                return;
+            }
+            fetchInFlight = true;
+        }
+
         Task<Boolean> task = forceRefresh
                 ? remoteConfig.fetch(0L).onSuccessTask(unused -> remoteConfig.activate())
                 : remoteConfig.fetchAndActivate();
@@ -78,8 +91,18 @@ public class FirebaseConfigHelper {
                 } else {
                     Log.e(TAG, "Remote config fetch failed", completed.getException());
                 }
-                if (onComplete != null) {
-                    onComplete.run();
+                java.util.List<Runnable> callbacks;
+                synchronized (FETCH_LOCK) {
+                    fetchInFlight = false;
+                    callbacks = new java.util.ArrayList<>(pendingCallbacks);
+                    pendingCallbacks.clear();
+                }
+                for (Runnable cb : callbacks) {
+                    try {
+                        cb.run();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Remote config callback failed", t);
+                    }
                 }
             }
         });

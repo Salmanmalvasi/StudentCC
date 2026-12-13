@@ -338,20 +338,36 @@ public class SettingsRepository {
         return context.getSharedPreferences("com.salmanmalvasi.studentcc", Context.MODE_PRIVATE);
     }
 
-    public static SharedPreferences getEncryptedSharedPreferences(Context context) {
-        try {
-            MasterKey masterKey = new MasterKey.Builder(context, MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                    .build();
+    private static volatile SharedPreferences cachedEncryptedSharedPreferences;
 
-            return EncryptedSharedPreferences.create(
-                    context,
-                    "credentials",
-                    masterKey,
-                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
-        } catch (Exception e) {
+    public static SharedPreferences getEncryptedSharedPreferences(Context context) {
+        if (context == null) {
             return null;
+        }
+        SharedPreferences cached = cachedEncryptedSharedPreferences;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (SettingsRepository.class) {
+            if (cachedEncryptedSharedPreferences != null) {
+                return cachedEncryptedSharedPreferences;
+            }
+            try {
+                Context appContext = context.getApplicationContext();
+                MasterKey masterKey = new MasterKey.Builder(appContext, MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                        .build();
+
+                cachedEncryptedSharedPreferences = EncryptedSharedPreferences.create(
+                        appContext,
+                        "credentials",
+                        masterKey,
+                        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
+                return cachedEncryptedSharedPreferences;
+            } catch (Exception e) {
+                return null;
+            }
         }
     }
 

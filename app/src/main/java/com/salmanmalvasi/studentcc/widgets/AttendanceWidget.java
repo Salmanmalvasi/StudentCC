@@ -18,14 +18,27 @@ public class AttendanceWidget extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
-        // There may be multiple widgets active, so update all of them
-        for (int appWidgetId : appWidgetIds) {
-            updateAppWidget(context, appWidgetManager, appWidgetId);
-        }
+        if (appWidgetIds == null || appWidgetIds.length == 0) return;
+        PendingResult pending = goAsync();
+        Context appContext = context.getApplicationContext();
+        io.reactivex.rxjava3.core.Completable.fromAction(() -> {
+                    for (int appWidgetId : appWidgetIds) {
+                        renderAppWidget(appContext, appWidgetManager, appWidgetId);
+                    }
+                })
+                .subscribeOn(Schedulers.io())
+                .doFinally(pending::finish)
+                .subscribe(() -> {}, e -> android.util.Log.w("AttendanceWidget", "Unable to update attendance widget", e));
     }
 
     static void updateAppWidget(Context context, AppWidgetManager appWidgetManager, int appWidgetId) {
-        // Construct the RemoteViews object
+        Context appContext = context.getApplicationContext();
+        io.reactivex.rxjava3.core.Completable.fromAction(() -> renderAppWidget(appContext, appWidgetManager, appWidgetId))
+                .subscribeOn(Schedulers.io())
+                .subscribe(() -> {}, e -> android.util.Log.w("AttendanceWidget", "Unable to update attendance widget", e));
+    }
+
+    private static void renderAppWidget(Context context, AppWidgetManager appWidgetManager, int appWidgetId) {
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_attendance);
 
         // Open app on click
@@ -39,43 +52,38 @@ public class AttendanceWidget extends AppWidgetProvider {
         views.setOnClickPendingIntent(R.id.widget_percentage, pendingIntent);
         views.setOnClickPendingIntent(R.id.widget_status, pendingIntent);
 
-        // Fetch data
-        AppDatabase db = AppDatabase.getInstance(context);
-        db.attendanceDao().getAll()
-                .subscribeOn(Schedulers.io())
-                .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(attendanceList -> {
-                    if (attendanceList != null && !attendanceList.isEmpty()) {
-                        int totalAttended = 0;
-                        int totalClasses = 0;
+        try {
+            AppDatabase db = AppDatabase.getInstance(context);
+            java.util.List<Attendance> attendanceList = db.attendanceDao().getAll().blockingGet();
+            if (attendanceList != null && !attendanceList.isEmpty()) {
+                int totalAttended = 0;
+                int totalClasses = 0;
 
-                        for (Attendance att : attendanceList) {
-                            if (att.attended != null && att.total != null) {
-                                totalAttended += att.attended;
-                                totalClasses += att.total;
-                            }
-                        }
-
-                        if (totalClasses > 0) {
-                            float percentage = ((float) totalAttended / totalClasses) * 100;
-                            views.setTextViewText(R.id.widget_percentage, String.format("%.1f%%", percentage));
-                            views.setTextViewText(R.id.widget_status, "Overall Attendance");
-                        } else {
-                            views.setTextViewText(R.id.widget_percentage, "--%");
-                            views.setTextViewText(R.id.widget_status, "No Data");
-                        }
-                    } else {
-                        views.setTextViewText(R.id.widget_percentage, "--%");
-                        views.setTextViewText(R.id.widget_status, "No Data");
+                for (Attendance att : attendanceList) {
+                    if (att.attended != null && att.total != null) {
+                        totalAttended += att.attended;
+                        totalClasses += att.total;
                     }
-                    appWidgetManager.updateAppWidget(appWidgetId, views);
-                }, error -> {
-                    views.setTextViewText(R.id.widget_percentage, "Err");
-                    appWidgetManager.updateAppWidget(appWidgetId, views);
-                });
+                }
 
-        // Initial update while fetching
-        views.setTextViewText(R.id.widget_percentage, "...");
+                if (totalClasses > 0) {
+                    float percentage = ((float) totalAttended / totalClasses) * 100f;
+                    views.setTextViewText(R.id.widget_percentage, String.format(java.util.Locale.US, "%.1f%%", percentage));
+                    views.setTextViewText(R.id.widget_status, "Overall Attendance");
+                } else {
+                    views.setTextViewText(R.id.widget_percentage, "--%");
+                    views.setTextViewText(R.id.widget_status, "No Data");
+                }
+            } else {
+                views.setTextViewText(R.id.widget_percentage, "--%");
+                views.setTextViewText(R.id.widget_status, "No Data");
+            }
+        } catch (Throwable error) {
+            android.util.Log.w("AttendanceWidget", "Error loading attendance for widget", error);
+            views.setTextViewText(R.id.widget_percentage, "--%");
+            views.setTextViewText(R.id.widget_status, "Sync Needed");
+        }
+
         appWidgetManager.updateAppWidget(appWidgetId, views);
     }
 

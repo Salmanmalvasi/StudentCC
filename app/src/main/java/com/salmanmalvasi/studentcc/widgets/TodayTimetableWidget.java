@@ -42,6 +42,7 @@ public class TodayTimetableWidget extends AppWidgetProvider {
     public void onReceive(Context context, Intent intent) {
         super.onReceive(context, intent);
 
+        if (intent == null) return;
         String action = intent.getAction();
         if (action == null) return;
 
@@ -49,17 +50,40 @@ public class TodayTimetableWidget extends AppWidgetProvider {
 
         if (ACTION_REFRESH.equals(action)) {
             int appWidgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
-            if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.widget_classes_list);
-                updateAppWidget(context, appWidgetManager, appWidgetId);
-            } else {
-                updateAllWidgets(context);
-            }
-            android.widget.Toast.makeText(context, "Timetable widget updated", android.widget.Toast.LENGTH_SHORT).show();
+            PendingResult pending = goAsync();
+            Context appContext = context.getApplicationContext();
+            io.reactivex.rxjava3.core.Completable.fromAction(() -> {
+                        if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                            renderAppWidget(appContext, appWidgetManager, appWidgetId);
+                        } else {
+                            int[] ids = appWidgetManager.getAppWidgetIds(new ComponentName(appContext, TodayTimetableWidget.class));
+                            if (ids != null) {
+                                for (int id : ids) {
+                                    renderAppWidget(appContext, appWidgetManager, id);
+                                }
+                            }
+                        }
+                    })
+                    .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io())
+                    .doFinally(pending::finish)
+                    .subscribe(() -> {}, e -> android.util.Log.w("TimetableWidget", "Unable to refresh dated timetable", e));
+            android.widget.Toast.makeText(appContext, "Timetable widget updated", android.widget.Toast.LENGTH_SHORT).show();
         } else if (Intent.ACTION_DATE_CHANGED.equals(action) ||
                    Intent.ACTION_TIME_CHANGED.equals(action) ||
                    Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
-            updateAllWidgets(context);
+            PendingResult pending = goAsync();
+            Context appContext = context.getApplicationContext();
+            io.reactivex.rxjava3.core.Completable.fromAction(() -> {
+                        int[] ids = appWidgetManager.getAppWidgetIds(new ComponentName(appContext, TodayTimetableWidget.class));
+                        if (ids != null) {
+                            for (int id : ids) {
+                                renderAppWidget(appContext, appWidgetManager, id);
+                            }
+                        }
+                    })
+                    .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io())
+                    .doFinally(pending::finish)
+                    .subscribe(() -> {}, e -> android.util.Log.w("TimetableWidget", "Unable to refresh dated timetable on date change", e));
         }
     }
 
@@ -133,17 +157,22 @@ public class TodayTimetableWidget extends AppWidgetProvider {
         views.setPendingIntentTemplate(R.id.widget_classes_list, pendingItemLaunch);
 
         // Synchronously check class count so views has complete text before updating
-        AppDatabase db = AppDatabase.getInstance(context);
-        java.util.List<Timetable.AllData> datedClasses;
-        try { datedClasses=com.salmanmalvasi.studentcc.planning.TimetableRepository.onDate(context,java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE)); }
-        catch(Exception e){datedClasses=java.util.Collections.emptyList();}
-        boolean isHoliday=false;
-        if (isHoliday) {
+        java.time.LocalDate todayDate = java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE);
+        com.salmanmalvasi.studentcc.planning.TimetableRepository.DaySchedule schedule = null;
+        try {
+            schedule = com.salmanmalvasi.studentcc.planning.TimetableRepository.daySchedule(context, todayDate);
+        } catch (Throwable e) {
+            android.util.Log.w("TimetableWidget", "Unable to resolve day schedule", e);
+        }
+        boolean isHoliday = schedule != null && schedule.holiday;
+        List<Timetable.AllData> datedClasses = schedule != null && schedule.scheduledClasses != null
+                ? schedule.scheduledClasses
+                : java.util.Collections.emptyList();
+        if (isHoliday && datedClasses.isEmpty()) {
             views.setTextViewText(R.id.widget_class_count, "Holiday (No Classes)");
         } else {
             try {
-                List<Timetable.AllData> classes = datedClasses;
-                int count = (classes != null) ? classes.size() : 0;
+                int count = datedClasses.size();
                 if (count == 0) {
                     views.setTextViewText(R.id.widget_class_count, "No classes scheduled");
                 } else if (count == 1) {
@@ -157,6 +186,7 @@ public class TodayTimetableWidget extends AppWidgetProvider {
         }
 
         appWidgetManager.updateAppWidget(appWidgetId, views);
+        appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.widget_classes_list);
     }
 
     public static void updateAllWidgets(Context context) {

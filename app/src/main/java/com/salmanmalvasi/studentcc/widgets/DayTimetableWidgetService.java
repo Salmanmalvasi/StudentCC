@@ -27,8 +27,8 @@ public class DayTimetableWidgetService extends RemoteViewsService {
         private final Context context;
         private final int appWidgetId;
         private int fixedDay = -1; // -1 means dynamic "Today"
-        private int currentResolvedDay = 1;
-        private final List<Timetable.AllData> classes = new ArrayList<>();
+        private volatile int currentResolvedDay = 1;
+        private volatile List<Timetable.AllData> classes = java.util.Collections.emptyList();
 
         public DayTimetableRemoteViewsFactory(Context context, Intent intent) {
             this.context = context;
@@ -42,17 +42,23 @@ public class DayTimetableWidgetService extends RemoteViewsService {
 
         @Override
         public void onDataSetChanged() {
-            classes.clear();
-
-            java.time.LocalDate today=java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE);
-            this.currentResolvedDay=today.getDayOfWeek().getValue()%7;
-            try { classes.addAll(com.salmanmalvasi.studentcc.planning.TimetableRepository.onDate(context,today)); }
-            catch(Exception e){android.util.Log.w("DayTimetableWidget","Dated timetable unavailable",e);}
+            long identity = android.os.Binder.clearCallingIdentity();
+            try {
+                java.time.LocalDate today = java.time.LocalDate.now(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE);
+                this.currentResolvedDay = today.getDayOfWeek().getValue() % 7;
+                List<Timetable.AllData> resolved = com.salmanmalvasi.studentcc.planning.TimetableRepository.onDate(context, today);
+                this.classes = resolved != null ? new ArrayList<>(resolved) : java.util.Collections.emptyList();
+            } catch (Throwable e) {
+                android.util.Log.w("DayTimetableWidget", "Dated timetable unavailable", e);
+                this.classes = java.util.Collections.emptyList();
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity);
+            }
         }
 
         @Override
         public void onDestroy() {
-            classes.clear();
+            this.classes = java.util.Collections.emptyList();
         }
 
         @Override
@@ -62,11 +68,12 @@ public class DayTimetableWidgetService extends RemoteViewsService {
 
         @Override
         public RemoteViews getViewAt(int position) {
-            if (position < 0 || position >= classes.size()) {
+            List<Timetable.AllData> snapshot = this.classes;
+            if (position < 0 || position >= snapshot.size()) {
                 return null;
             }
 
-            Timetable.AllData item = classes.get(position);
+            Timetable.AllData item = snapshot.get(position);
             RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.item_widget_timetable_class);
 
             // 1. Time

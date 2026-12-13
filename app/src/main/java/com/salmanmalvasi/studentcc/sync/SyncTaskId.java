@@ -20,7 +20,8 @@ public enum SyncTaskId {
     SPOTLIGHT("Spotlight Campus Notices"),
     RECEIPTS("Finance Fee Receipts"),
     CALENDAR("Academic Calendar Events"),
-    LEAVE("Hostel Leave History");
+    LEAVE("Hostel Leave History"),
+    BIOMETRIC("Student Biometric Logs");
 
     private final String displayName;
 

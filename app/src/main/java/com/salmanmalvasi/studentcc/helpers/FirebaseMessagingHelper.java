@@ -148,6 +148,8 @@ public class FirebaseMessagingHelper {
                         Log.w(TAG, "Subscribe to " + UPDATE_TOPIC + " failed", task.getException());
                     }
                 });
+    }
+
     public static boolean isReleaseBuildType(String buildType) {
         return "release".equalsIgnoreCase(buildType == null ? "" : buildType.trim());
     }
@@ -784,9 +786,6 @@ public class FirebaseMessagingHelper {
 
     public static boolean shouldOpenAppUpdateFromIntent(Intent intent) {
         if (intent == null) return false;
-        return ACTION_APP_UPDATE.equals(intent.getAction())
-                || intent.getBooleanExtra(EXTRA_OPEN_APP_UPDATE, false)
-                || intent.getBooleanExtra(EXTRA_FORCE_UPDATE_CHECK, false);
         return shouldOpenAppUpdate(
                 intent.getAction(),
                 intent.getBooleanExtra(EXTRA_OPEN_APP_UPDATE, false),

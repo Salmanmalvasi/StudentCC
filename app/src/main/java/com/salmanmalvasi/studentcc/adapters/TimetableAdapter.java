@@ -88,7 +88,12 @@ public class TimetableAdapter extends RecyclerView.Adapter<TimetableAdapter.View
         Context context = timetableView.getContext();
         if (!schedule.scheduledClasses.isEmpty()) {
             showRegularOnHoliday[position] = false;
-            timetableView.setAdapter(new TimetableItemAdapter(schedule.scheduledClasses, status));
+            TimetableItemAdapter items = new TimetableItemAdapter(schedule.scheduledClasses, status);
+            if (hasSimulatedAttendance(schedule.scheduledClasses)) {
+                timetableView.setAdapter(new ConcatAdapter(new SimulationNoticeAdapter(), items));
+            } else {
+                timetableView.setAdapter(items);
+            }
             return;
         }
         String dayName = (position >= 0 && position < DAY_NAMES.length) ? DAY_NAMES[position] : "this day";
@@ -108,7 +113,11 @@ public class TimetableAdapter extends RecyclerView.Adapter<TimetableAdapter.View
             });
             RecyclerView.Adapter<?> items = new TimetableItemAdapter(
                     schedule.regularClasses, TimetableItemAdapter.STATUS_FUTURE);
-            timetableView.setAdapter(new ConcatAdapter(banner, items));
+            if (hasSimulatedAttendance(schedule.regularClasses)) {
+                timetableView.setAdapter(new ConcatAdapter(banner, new SimulationNoticeAdapter(), items));
+            } else {
+                timetableView.setAdapter(new ConcatAdapter(banner, items));
+            }
             return;
         }
         String title = schedule.holiday
@@ -138,6 +147,59 @@ public class TimetableAdapter extends RecyclerView.Adapter<TimetableAdapter.View
                         return "View " + dayName + " classes";
                     }
                 }));
+    }
+
+    private static boolean hasSimulatedAttendance(List<Timetable.AllData> classes) {
+        for (Timetable.AllData row : classes) {
+            if (row.simulatedMissedUnits > 0 && row.simulatedAttendancePercentage != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** One-line notice shown above the day list while a simulation is active. */
+    private static final class SimulationNoticeAdapter
+            extends RecyclerView.Adapter<SimulationNoticeAdapter.NoticeViewHolder> {
+        private static final String MESSAGE =
+                "Simulated attendance is shown on each class. Official VTOP is unchanged.";
+
+        @NonNull
+        @Override
+        public NoticeViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            Context context = parent.getContext();
+            float density = context.getResources().getDisplayMetrics().density;
+            TextView label = new TextView(context);
+            RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            int marginH = (int) (24 * density);
+            int marginTop = (int) (4 * density);
+            params.setMargins(marginH, marginTop, marginH, 0);
+            label.setLayoutParams(params);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            label.setTextColor(MaterialColors.getColor(
+                    context, com.google.android.material.R.attr.colorPrimary, 0));
+            return new NoticeViewHolder(label);
+        }
+
+        @Override
+        public void onBindViewHolder(@NonNull NoticeViewHolder holder, int position) {
+            holder.label.setText(MESSAGE);
+        }
+
+        @Override
+        public int getItemCount() {
+            return 1;
+        }
+
+        static final class NoticeViewHolder extends RecyclerView.ViewHolder {
+            final TextView label;
+
+            NoticeViewHolder(TextView itemView) {
+                super(itemView);
+                this.label = itemView;
+            }
+        }
     }
 
     private static final class RegularScheduleBannerAdapter

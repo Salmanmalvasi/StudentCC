@@ -91,6 +91,12 @@ public class HomeFragment extends Fragment {
     private float overallAttendance = 0f;
     private ViewPager2 timetablePager;
     private TextView lastUpdatedView;
+    private int biometricDayOffset = 0;
+    private TextView textBiometricDate;
+    private TextView textBiometricSubtitle;
+    private android.widget.LinearLayout biometricEntriesContainer;
+    private View btnBiometricPrev;
+    private View btnBiometricNext;
 
     public HomeFragment() {
         // Required empty public constructor
@@ -116,6 +122,12 @@ public class HomeFragment extends Fragment {
                 refreshAttendanceFromDatabase(
                         AppDatabase.getInstance(context),
                         SettingsRepository.getSharedPreferences(context));
+                // Refresh the timetable so each card re-renders with the latest
+                // simulation overlay (simulatedMissedUnits / simulatedAttendancePercentage).
+                if (timetablePager != null && timetablePager.getAdapter() != null) {
+                    timetablePager.getAdapter().notifyDataSetChanged();
+                }
+                refreshBiometricCard();
             }
         }
     };
@@ -142,6 +154,7 @@ public class HomeFragment extends Fragment {
                 AppDatabase.getInstance(requireContext()),
                 SettingsRepository.getSharedPreferences(requireContext()));
         updateLastUpdatedIndicator(lastUpdatedView);
+        refreshBiometricCard();
         if (timetablePager != null && timetablePager.getAdapter() != null) {
             timetablePager.getAdapter().notifyDataSetChanged();
         }
@@ -264,6 +277,7 @@ public class HomeFragment extends Fragment {
 
         setupStatsCarousel(homeFragment, sharedPreferences);
         setupQuickActions(homeFragment);
+        setupBiometricCard(homeFragment);
 
         // Recalculate attendance directly from Room database to guarantee accuracy
         AppDatabase appDatabase = AppDatabase.getInstance(this.requireContext());
@@ -687,6 +701,7 @@ public class HomeFragment extends Fragment {
 
     private void setupStatsCarousel(View homeFragment, SharedPreferences sharedPreferences) {
         RecyclerView statsCarousel = homeFragment.findViewById(R.id.recycler_stats_carousel);
+        statsCarousel.setItemAnimator(null);
         LinearLayoutManager layoutManager = new LinearLayoutManager(requireContext(), LinearLayoutManager.HORIZONTAL,
                 false);
         statsCarousel.setLayoutManager(layoutManager);
@@ -743,6 +758,124 @@ public class HomeFragment extends Fragment {
         long y = com.salmanmalvasi.studentcc.planning.AttendanceEngine.algebraicSkipCapacity(
                 attended, total, 85.0);
         return "Can skip " + y + " classes";
+    }
+
+    private void setupBiometricCard(View root) {
+        if (root == null) return;
+        textBiometricDate = root.findViewById(R.id.text_biometric_date);
+        textBiometricSubtitle = root.findViewById(R.id.text_biometric_subtitle);
+        biometricEntriesContainer = root.findViewById(R.id.biometric_entries_container);
+        btnBiometricPrev = root.findViewById(R.id.btn_biometric_prev);
+        btnBiometricNext = root.findViewById(R.id.btn_biometric_next);
+
+        if (btnBiometricPrev != null) {
+            btnBiometricPrev.setOnClickListener(v -> {
+                if (biometricDayOffset > -(com.salmanmalvasi.studentcc.helpers.BiometricRepository.DEFAULT_DAYS_TO_FETCH - 1)) {
+                    biometricDayOffset--;
+                    refreshBiometricCard();
+                }
+            });
+        }
+        if (btnBiometricNext != null) {
+            btnBiometricNext.setOnClickListener(v -> {
+                if (biometricDayOffset < 0) {
+                    biometricDayOffset++;
+                    refreshBiometricCard();
+                }
+            });
+        }
+        refreshBiometricCard();
+    }
+
+    private void refreshBiometricCard() {
+        if (!isAdded() || getContext() == null || biometricEntriesContainer == null) {
+            return;
+        }
+        Context ctx = getContext();
+        Calendar cal = Calendar.getInstance();
+        cal.add(Calendar.DAY_OF_YEAR, biometricDayOffset);
+        String dateKey = com.salmanmalvasi.studentcc.helpers.BiometricRepository.formatVtopDate(cal);
+
+        if (textBiometricDate != null) {
+            if (biometricDayOffset == 0) {
+                textBiometricDate.setText("Today");
+            } else if (biometricDayOffset == -1) {
+                textBiometricDate.setText("Yesterday");
+            } else {
+                textBiometricDate.setText(new SimpleDateFormat("dd MMM", Locale.US).format(cal.getTime()));
+            }
+        }
+        if (btnBiometricNext != null) {
+            btnBiometricNext.setEnabled(biometricDayOffset < 0);
+            btnBiometricNext.setAlpha(biometricDayOffset < 0 ? 1.0f : 0.35f);
+        }
+        if (btnBiometricPrev != null) {
+            boolean canGoBack = biometricDayOffset > -(com.salmanmalvasi.studentcc.helpers.BiometricRepository.DEFAULT_DAYS_TO_FETCH - 1);
+            btnBiometricPrev.setEnabled(canGoBack);
+            btnBiometricPrev.setAlpha(canGoBack ? 1.0f : 0.35f);
+        }
+
+        List<com.salmanmalvasi.studentcc.models.BiometricRecord> records =
+                com.salmanmalvasi.studentcc.helpers.BiometricRepository.getRecordsForDate(ctx, dateKey);
+        long lastSynced = com.salmanmalvasi.studentcc.helpers.BiometricRepository.getLastSyncedAt(ctx);
+
+        if (textBiometricSubtitle != null) {
+            if (lastSynced <= 0L) {
+                textBiometricSubtitle.setText("Sync to load biometric punches");
+            } else if (records.isEmpty()) {
+                textBiometricSubtitle.setText("0 punches · " + dateKey);
+            } else {
+                textBiometricSubtitle.setText(records.size() + (records.size() == 1 ? " punch · " : " punches · ") + dateKey);
+            }
+        }
+
+        biometricEntriesContainer.removeAllViews();
+        int colorOnSurface = MaterialColors.getColor(biometricEntriesContainer, com.google.android.material.R.attr.colorOnSurface);
+        int colorOnSurfaceVariant = MaterialColors.getColor(biometricEntriesContainer, com.google.android.material.R.attr.colorOnSurfaceVariant);
+        int colorPrimary = MaterialColors.getColor(biometricEntriesContainer, com.google.android.material.R.attr.colorPrimary);
+
+        if (records.isEmpty()) {
+            TextView empty = new TextView(ctx);
+            empty.setText(lastSynced <= 0L ? "Run Quick Sync or Full Sync to fetch your punches." : "No biometric punches recorded for this date.");
+            empty.setTextSize(13f);
+            empty.setTextColor(colorOnSurfaceVariant);
+            biometricEntriesContainer.addView(empty);
+            return;
+        }
+
+        float density = getResources().getDisplayMetrics().density;
+        int padV = (int) (6 * density);
+
+        for (com.salmanmalvasi.studentcc.models.BiometricRecord rec : records) {
+            android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
+            row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(0, padV, 0, padV);
+
+            TextView venueView = new TextView(ctx);
+            venueView.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            venueView.setText(rec.venue.isEmpty() ? "Unknown Venue" : rec.venue);
+            venueView.setTextSize(14f);
+            venueView.setTypeface(null, android.graphics.Typeface.BOLD);
+            venueView.setTextColor(colorOnSurface);
+
+            TextView timeView = new TextView(ctx);
+            timeView.setText(rec.getFormattedTime());
+            timeView.setTextSize(13f);
+            timeView.setTextColor(colorPrimary);
+            timeView.setPadding((int) (8 * density), 0, (int) (8 * density), 0);
+
+            TextView statusView = new TextView(ctx);
+            statusView.setText(rec.status.isEmpty() ? "" : rec.status);
+            statusView.setTextSize(11f);
+            statusView.setTextColor(colorOnSurfaceVariant);
+
+            row.addView(venueView);
+            row.addView(timeView);
+            row.addView(statusView);
+            biometricEntriesContainer.addView(row);
+        }
     }
 
     private void toggleAttendanceDisplay(SharedPreferences sharedPreferences) {

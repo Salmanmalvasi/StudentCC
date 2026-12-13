@@ -68,6 +68,9 @@ public class VTOPHelper {
                  */
                 @Override
                 public void onRequestCaptcha(int captchaType, Bitmap bitmap, WebView webView) {
+                    if (context instanceof Activity && (((Activity) context).isFinishing() || ((Activity) context).isDestroyed())) {
+                        return;
+                    }
                     if (captchaType == VTOPService.CAPTCHA_DEFAULT) {
                         View captchaLayout = ((Activity) context).getLayoutInflater().inflate(R.layout.layout_dialog_captcha_default, null);
                         ImageView captchaImage = captchaLayout.findViewById(R.id.image_view_captcha);
@@ -317,7 +320,10 @@ public class VTOPHelper {
                 this.vtopService.endService(false);
             }
 
-            this.context.unbindService(serviceConnection);
+            try {
+                this.context.unbindService(serviceConnection);
+            } catch (IllegalArgumentException ignored) {
+            }
             this.initiator.onLoading(false);
             this.isBound = false;
         }

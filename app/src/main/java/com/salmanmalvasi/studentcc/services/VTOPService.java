@@ -563,7 +563,14 @@ public class VTOPService extends Service {
             }
             this.pageState = null;
             this.syncMetrics = new com.salmanmalvasi.studentcc.sync.SyncMetrics();
-            this.startForeground(SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD, this.notification.build());
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                this.startForeground(
+                        SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD,
+                        this.notification.build(),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                this.startForeground(SettingsRepository.NOTIFICATION_ID_VTOP_DOWNLOAD, this.notification.build());
+            }
             android.util.Log.i("VTOPService",
                     "VTOPService started foreground sync execution. isAllSemestersSync=" + isAllSemestersSync);
 
@@ -876,6 +883,10 @@ public class VTOPService extends Service {
      * @param force If force is true, it will end the service no matter what
      */
     public void endService(boolean force) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> endService(force));
+            return;
+        }
         if (!force && this.progress != null && this.progress != -1) {
             return;
         }
@@ -885,7 +896,9 @@ public class VTOPService extends Service {
         stopForeground(true);
 
         try {
-            this.callback.onServiceEnd();
+            if (this.callback != null) {
+                this.callback.onServiceEnd();
+            }
         } catch (Exception ignored) {
         }
     }
@@ -970,6 +983,10 @@ public class VTOPService extends Service {
      * Function to handle errors.
      */
     private void error(final int errorCode, final String errorMessage) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> error(errorCode, errorMessage));
+            return;
+        }
         errorRetryCount++;
         String userFriendlyMsg = errorMessage;
         if (errorMessage != null
@@ -4856,6 +4873,35 @@ public class VTOPService extends Service {
         this.sharedPreferences.edit().putBoolean("isVTOPSignedIn", true).apply();
         this.sharedPreferences.edit().putLong("lastRefreshed", Calendar.getInstance().getTimeInMillis()).apply();
 
+        // Fetch Student Biometric logs in the background during WebView full sync
+        try {
+            final android.content.Context appCtx = getApplicationContext();
+            final String bioAuthId = SettingsRepository.getAuthorizedUsername(this);
+            final String bioCsrf = sharedPreferences.getString("last_csrf", "");
+            final String bioCookies = CookieManager.getInstance().getCookie(SettingsRepository.VTOP_BASE_URL);
+            final String bioUa = (webView != null && !isWebViewDestroyed)
+                    ? webView.getSettings().getUserAgentString()
+                    : sharedPreferences.getString("authorisedUserAgent", sharedPreferences.getString("userAgent", null));
+            if (bioCsrf != null && !bioCsrf.isEmpty() && bioAuthId != null && !bioAuthId.isEmpty()
+                    && bioCookies != null && !bioCookies.isEmpty()) {
+                io.reactivex.rxjava3.core.Completable.fromAction(() -> {
+                    int count = com.salmanmalvasi.studentcc.helpers.BiometricRepository.fetchAndCacheRecentDays(
+                            appCtx,
+                            SettingsRepository.VTOP_BASE_URL,
+                            bioCsrf,
+                            bioAuthId,
+                            bioCookies,
+                            bioUa,
+                            com.salmanmalvasi.studentcc.helpers.BiometricRepository.DEFAULT_DAYS_TO_FETCH);
+                    if (count >= 0) {
+                        appCtx.sendBroadcast(new Intent("DATA_UPDATED").setPackage(appCtx.getPackageName()));
+                    }
+                }).subscribeOn(Schedulers.io()).subscribe(() -> {
+                }, err -> android.util.Log.w("VTOPService", "Biometric sync notice: " + err.getMessage()));
+            }
+        } catch (Exception ignored) {
+        }
+
         try {
             com.salmanmalvasi.studentcc.integrations.studentcc.StudentCCSharingManager
                     .getInstance(getApplicationContext()).onAcademicDataSyncCompleted(syncAccount);
@@ -4875,6 +4921,8 @@ public class VTOPService extends Service {
 
         Intent dataUpdatedIntent = new Intent("DATA_UPDATED").setPackage(getPackageName());
         sendBroadcast(dataUpdatedIntent);
+        com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(getApplicationContext());
+        com.salmanmalvasi.studentcc.widgets.AttendanceWidget.updateAllWidgets(getApplicationContext());
 
         this.endService(true);
     }

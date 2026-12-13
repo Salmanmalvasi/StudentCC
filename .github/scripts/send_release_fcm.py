@@ -244,7 +244,6 @@ def has_notification_marker(release: dict[str, Any]) -> bool:
     return any(asset.get("name") == MARKER_ASSET_NAME for asset in (release.get("assets") or []))
 
 
-def build_fcm_payload(metadata: dict[str, Any], topic: str) -> dict[str, Any]:
 def extract_gradle_version_info(gradle_path: str) -> dict[str, Any]:
     """Read versionCode and versionName from app/build.gradle for safe test payloads."""
     with open(gradle_path, encoding="utf-8") as handle:
@@ -273,21 +272,18 @@ def build_fcm_payload(metadata: dict[str, Any], topic: str, *, test_mode: bool =
     mandatory = min_supported > 0
 
     title = f"StudentCC v{version_name} Available!"
-    if mandatory:
     if test_mode:
-        title = f"[Test] StudentCC v{version_name} Available!"
+        title = f"[Test] {title}"
         body = (
             f"Test update notification for StudentCC v{version_name} (code {version_code}). "
             "Tap to verify the in-app update flow."
         )
     elif mandatory:
-        title = f"StudentCC v{version_name} Available!"
         body = (
             f"Important StudentCC v{version_name} update is available. "
             "Update now to continue using the app with the latest fixes and improvements."
         )
     else:
-        title = f"StudentCC v{version_name} Available!"
         body = (
             f"A new version of StudentCC (v{version_name}) is available. "
             "Update now to get the latest features, improvements and bug fixes."
@@ -316,19 +312,6 @@ def build_fcm_payload(metadata: dict[str, Any], topic: str, *, test_mode: bool =
                 "priority": "high",
                 "ttl": "604800s",
             },
-            "data": {
-                "type": "app_update",
-                "action": "open_app_update",
-                "title": title,
-                "body": body,
-                "version_name": str(version_name),
-                "version_code": str(version_code),
-                "tag_name": str(tag_name),
-                "minimum_supported_version_code": str(min_supported),
-                "mandatory": "true" if mandatory else "false",
-                "priority": "high",
-                "click_action": "com.salmanmalvasi.studentcc.ACTION_APP_UPDATE",
-            },
             "data": data,
         }
     }
@@ -343,7 +326,6 @@ def send_fcm_message(
     validate_only: bool = False,
 ) -> dict[str, Any]:
     endpoint = f"{fcm_base_url.rstrip('/')}/v1/projects/{project_id}/messages:send"
-    body = json.dumps(payload).encode("utf-8")
     wire_payload = dict(payload)
     if validate_only:
         wire_payload["validate_only"] = True
@@ -522,8 +504,7 @@ def run_notification(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Send FCM HTTP v1 topic notification for a StudentCC release.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="GitHub repo (owner/name)")
-    parser.add_argument("--tag", required=True, help="Published GitHub release tag (e.g. v1.7.0)")
-    parser.add_argument("--tag", required=False, help="Published GitHub release tag (e.g. v1.7.0)")
+    parser.add_argument("--tag", help="Published GitHub release tag (e.g. v1.7.0)")
     parser.add_argument("--topic", default=DEFAULT_TOPIC, help="FCM topic (default: update_notifications)")
     parser.add_argument("--test-notification", action="store_true", help="Send a safe test notification using app/build.gradle version info (refuses production topic)")
     parser.add_argument("--gradle-file", default="app/build.gradle", help="Path to app/build.gradle when --test-notification is set")
@@ -541,7 +522,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if not args.repo:
     if not args.repo and not args.test_notification:
         parser.error("--repo or GITHUB_REPOSITORY is required.")
     if not re.fullmatch(r"[A-Za-z0-9-_.~%]+", args.topic.strip()):

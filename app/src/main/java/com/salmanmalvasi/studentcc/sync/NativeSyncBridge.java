@@ -169,7 +169,6 @@ public class NativeSyncBridge {
                 try {
                     List<Course> existingCourses = appDatabase.coursesDao().getAllCourses().blockingGet();
                     List<Slot> existingSlots = appDatabase.coursesDao().getAllSlots().blockingGet();
-                    if (existingCourses != null && !existingCourses.isEmpty()) {
                     boolean matchesSemester = existingCourses != null && !existingCourses.isEmpty();
                     if (matchesSemester) {
                         for (Course c : existingCourses) {
@@ -185,9 +184,6 @@ public class NativeSyncBridge {
                         if (existingSlots != null && !existingSlots.isEmpty()) {
                             context.getStagedData().cachedSlots.addAll(existingSlots);
                         }
-                    }
-                    if (existingSlots != null && !existingSlots.isEmpty()) {
-                        context.getStagedData().cachedSlots.addAll(existingSlots);
                     }
                 } catch (Exception ignored) {}
             }
@@ -349,7 +345,7 @@ public class NativeSyncBridge {
                                          AtomicInteger completedCounter,
                                          ProgressListener progressListener) {
         List<SyncTask> tasks = new ArrayList<>();
-        final int totalTasks = quickSyncOnly ? 5 : 13;
+        final int totalTasks = quickSyncOnly ? 6 : 14;
 
         // CGPA is useful on both sync modes; quick sync previously skipped the full PROFILE task.
         tasks.add(new NativeTask(SyncTaskId.CREDITS, Collections.emptySet(), completedCounter, totalTasks, progressListener, false) {
@@ -882,6 +878,28 @@ public class NativeSyncBridge {
                 }
             });
         }
+
+        // Biometric Logs Task (runs in both Quick Sync and Full Sync; non-essential)
+        tasks.add(new NativeTask(SyncTaskId.BIOMETRIC, Collections.emptySet(), completedCounter, totalTasks, progressListener, false) {
+            @Override
+            public SyncTaskResult executeTask(SyncContext ctx) {
+                try {
+                    if (NativeSyncBridge.this.context != null) {
+                        com.salmanmalvasi.studentcc.helpers.BiometricRepository.fetchAndCacheRecentDays(
+                                NativeSyncBridge.this.context,
+                                com.salmanmalvasi.studentcc.helpers.SettingsRepository.VTOP_BASE_URL,
+                                ctx.getCsrfToken(),
+                                ctx.getAuthorizedID(),
+                                ctx.getCookieHeader(),
+                                null,
+                                com.salmanmalvasi.studentcc.helpers.BiometricRepository.DEFAULT_DAYS_TO_FETCH);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Optional BIOMETRIC task notice: " + e.getMessage());
+                }
+                return SyncTaskResult.success(10L);
+            }
+        });
 
         return tasks;
     }

@@ -43,8 +43,8 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         minSdkVersion 24
         targetSdkVersion 34
-        versionCode 22
-        versionName "1.7.0"
+        versionCode 23
+        versionName "1.7.1"
 
         // Use the hosted pool by default; retain an override for alternate deployments.
         buildConfigField "String", "STUDENTCC_STATS_BASE_URL", groovy.json.JsonOutput.toJson(
@@ -126,6 +126,13 @@ android {
         }
     }
     namespace 'com.salmanmalvasi.studentcc'
+}
+
+androidComponents {
+    onVariants(selector().withBuildType('release')) { variant ->
+        // Keep local faculty data out of distributed APKs even when it exists in the checkout.
+        variant.androidResources.ignoreAssetsPatterns.add('fac_det.txt')
+    }
 }
 
 dependencies {

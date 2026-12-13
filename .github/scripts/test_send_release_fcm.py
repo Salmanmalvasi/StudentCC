@@ -216,7 +216,7 @@ class SendReleaseFcmTest(unittest.TestCase):
         self.assertIn("test_fcm_only", workflow)
         self.assertIn("--test-notification", workflow)
         self.assertIn("--topic update_notifications_test", workflow)
-        self.assertIn("--topic update_notifications", workflow)
+        self.assertIn('--topic "$NOTIFY_TOPIC"', workflow)
         self.assertIn("needs.release.outputs.publish_release == 'true'", workflow)
 
     def test_end_to_end_mock_servers_and_duplicate_guard_without_leaking_secrets(self) -> None:

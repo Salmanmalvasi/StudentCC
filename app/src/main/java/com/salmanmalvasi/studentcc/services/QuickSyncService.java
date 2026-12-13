@@ -75,7 +75,14 @@ public class QuickSyncService extends Service {
             return START_NOT_STICKY;
         }
 
-        startForeground(NOTIFICATION_ID, notificationBuilder.build());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                    NOTIFICATION_ID,
+                    notificationBuilder.build(),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(NOTIFICATION_ID, notificationBuilder.build());
+        }
         running = true;
 
         new Thread(this::performQuickSync).start();
@@ -214,31 +221,38 @@ public class QuickSyncService extends Service {
         getApplicationContext().sendBroadcast(new Intent("DATA_UPDATED").setPackage(getPackageName()));
         getApplicationContext().sendBroadcast(new Intent("OD_COUNT_UPDATED").setPackage(getPackageName()));
         com.salmanmalvasi.studentcc.widgets.TodayTimetableWidget.updateAllWidgets(getApplicationContext());
+        com.salmanmalvasi.studentcc.widgets.AttendanceWidget.updateAllWidgets(getApplicationContext());
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         main.post(() -> {
-            if (callback != null) callback.onComplete();
+            try {
+                if (callback != null) callback.onComplete();
+            } catch (Throwable ignored) {}
+            stopForeground(true);
+            stopSelf();
+            running = false;
         });
-        stopForeground(true);
-        stopSelf();
-        running = false;
     }
 
     private void finishWithError(String msg) {
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         main.post(() -> {
-            if (callback != null) {
-                callback.onError(msg);
-                callback.onLoading(false);
-            }
+            try {
+                if (callback != null) {
+                    callback.onError(msg);
+                    callback.onLoading(false);
+                }
+            } catch (Throwable ignored) {}
+            stopForeground(true);
+            stopSelf();
+            running = false;
         });
-        stopForeground(true);
-        stopSelf();
-        running = false;
     }
 
     private void updateNotification(String text) {
-        notificationBuilder.setContentText(text);
-        notificationManager.notify(NOTIFICATION_ID, notificationBuilder.build());
+        try {
+            notificationBuilder.setContentText(text);
+            notificationManager.notify(NOTIFICATION_ID, notificationBuilder.build());
+        } catch (Throwable ignored) {}
     }
 
     private void createNotificationChannel() {

@@ -14,11 +14,12 @@ on:
         type: string
       notification_topic:
         description: 'FCM topic for release broadcast (default: update_notifications)'
-      test_fcm_only:
-        description: 'Verify FIREBASE_SERVICE_ACCOUNT_JSON secret and send ONLY to update_notifications_test (no release)'
         required: false
         default: 'update_notifications'
         type: string
+      test_fcm_only:
+        description: 'Verify FIREBASE_SERVICE_ACCOUNT_JSON secret and send ONLY to update_notifications_test (no release)'
+        required: false
         default: false
         type: boolean
 
@@ -56,7 +57,6 @@ jobs:
         ./gradlew testDebugUnitTest assembleDebug --console=plain
 
   release:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.test_fcm_only))
     needs: verify
     runs-on: ubuntu-latest
@@ -276,7 +276,6 @@ jobs:
           --gradle-file app/build.gradle
 
   notify_release:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.result == 'success' && needs.release.outputs.publish_release == 'true'
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.test_fcm_only)) && needs.release.result == 'success' && needs.release.outputs.publish_release == 'true'
     needs: [verify, release]
     runs-on: ubuntu-latest
@@ -302,14 +301,3 @@ jobs:
           --repo "$GITHUB_REPOSITORY" \
           --tag "$RELEASE_TAG" \
           --topic "$NOTIFY_TOPIC"
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Remove temporary signing key
-      if: always()
-      run: |
-        python3 - <<'PY'
-        import os, pathlib
-        (pathlib.Path(os.environ['RUNNER_TEMP']) / 'studentcc-release.keystore').unlink(missing_ok=True)
-        PY
-          --topic update_notifications

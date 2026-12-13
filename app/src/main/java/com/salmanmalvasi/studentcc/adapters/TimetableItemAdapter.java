@@ -237,11 +237,10 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                 }
             }
 
-            String simSuffix = (timetableItem.simulatedMissedUnits > 0
-                    && timetableItem.simulatedAttendancePercentage != null)
-                            ? " · Sim: " + timetableItem.simulatedAttendancePercentage + "%"
-                            : "";
-            setTimings(timetableItem.startTime, timetableItem.endTime, status, simSuffix);
+            boolean simulated = timetableItem.simulatedMissedUnits > 0
+                    && timetableItem.simulatedAttendancePercentage != null;
+            setTimings(timetableItem.startTime, timetableItem.endTime, status, "");
+            bindSimulatedAttendance(timetableItem, simulated);
 
             Integer effectivePct = timetableItem.simulatedAttendancePercentage != null
                     ? timetableItem.simulatedAttendancePercentage
@@ -389,8 +388,16 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                                     String simPrefix = simMissed > 0
                                             ? String.format(Locale.ENGLISH, "Sim (-%d · was %d%%): ", simMissed, course.attendancePercentage)
                                             : "";
+                                    float studentCgpa = com.salmanmalvasi.studentcc.helpers.SettingsRepository
+                                            .getSharedPreferences(context).getFloat("cgpa", 0f);
+                                    boolean cgpaExempt = com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                            .isCgpaExempt(studentCgpa);
+
                                     attendanceExcessText.setVisibility(View.VISIBLE);
-                                    if (atTarget) {
+                                    if (cgpaExempt) {
+                                        attendanceExcessText.setText(simPrefix + "Exempted from 75% criteria (9+ CGPA)");
+                                        attendanceExcessText.setTextColor(0xFF2E7D32);
+                                    } else if (atTarget) {
                                         long skip = com.salmanmalvasi.studentcc.planning.AttendanceEngine
                                                 .algebraicSkipCapacity(
                                                         displayAttended, displayTotal, 75.0);
@@ -413,6 +420,85 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                                         attendanceExcessText.setText(simPrefix + msg);
                                         attendanceExcessText.setTextColor(
                                                 MaterialColors.getColor(attendanceExcessText, R.attr.colorError));
+                                    }
+
+                                    // Append CAT lock budget ("CAT lock: X left, can miss Y") for this class
+                                    if (!cgpaExempt && course.courseCode != null) {
+                                        final String codeForCat = course.courseCode.trim();
+                                        final String typeForCat = course.courseType != null ? course.courseType.trim() : "";
+                                        final String baseLine = attendanceExcessText.getText().toString();
+                                        io.reactivex.rxjava3.core.Single.fromCallable(() -> {
+                                            android.content.SharedPreferences prefs = com.salmanmalvasi.studentcc.helpers.SettingsRepository
+                                                    .getSharedPreferences(context);
+                                            long nowMs = System.currentTimeMillis();
+                                            long customMs = prefs.getLong("cat_lock_custom_date_ms", 0L);
+                                            java.util.Calendar catStart = null;
+                                            if (customMs > nowMs - 24L * 60 * 60 * 1000) {
+                                                catStart = java.util.Calendar.getInstance();
+                                                catStart.setTimeInMillis(customMs);
+                                            } else {
+                                                try {
+                                                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CatDateInfo fromCal =
+                                                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.findNextCatFromCalendar(
+                                                                    appDatabase.calendarEventDao().getAll().blockingGet(),
+                                                                    java.util.Calendar.getInstance());
+                                                    if (fromCal != null) catStart = fromCal.catStart;
+                                                } catch (Exception ignored) {
+                                                }
+                                                if (catStart == null) {
+                                                    try {
+                                                        long earliest = Long.MAX_VALUE;
+                                                        for (com.salmanmalvasi.studentcc.models.Exam ex : appDatabase.examsDao().getExams().blockingGet()) {
+                                                            if (ex.startTime != null && ex.startTime > nowMs && ex.title != null) {
+                                                                String up = ex.title.toUpperCase(Locale.US);
+                                                                if ((up.contains("CAT") || up.contains("FAT")) && ex.startTime < earliest) {
+                                                                    earliest = ex.startTime;
+                                                                }
+                                                            }
+                                                        }
+                                                        if (earliest != Long.MAX_VALUE) {
+                                                            catStart = java.util.Calendar.getInstance();
+                                                            catStart.setTimeInMillis(earliest);
+                                                        }
+                                                    } catch (Exception ignored) {
+                                                    }
+                                                }
+                                            }
+                                            if (catStart == null) return "";
+                                            java.util.Calendar lockDate = com.salmanmalvasi.studentcc.planning.CatLockCalculator.computeLockDate(catStart);
+                                            java.util.Calendar startFrom = java.util.Calendar.getInstance();
+                                            startFrom.add(java.util.Calendar.DAY_OF_YEAR, 1);
+
+                                            java.util.Map<Integer, Integer> perDay = new java.util.HashMap<>();
+                                            for (int day = java.util.Calendar.SUNDAY; day <= java.util.Calendar.SATURDAY; day++) {
+                                                try {
+                                                    for (com.salmanmalvasi.studentcc.models.Timetable.AllData s : appDatabase.timetableDao().get(day).blockingGet()) {
+                                                        if (s.courseCode != null && s.courseCode.trim().equals(codeForCat)
+                                                                && (typeForCat.isEmpty() || s.courseType == null || s.courseType.trim().equals(typeForCat))) {
+                                                            Integer prev = perDay.get(day);
+                                                            perDay.put(day, (prev == null ? 0 : prev) + 1);
+                                                        }
+                                                    }
+                                                } catch (Exception ignored) {
+                                                }
+                                            }
+                                            int tillLock = com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                                    .countClassesBetween(startFrom, lockDate, perDay);
+                                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget budget =
+                                                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.calculateCourseBudget(
+                                                            displayAttended, displayTotal, tillLock, 75.0);
+                                            return String.format(Locale.ENGLISH,
+                                                    "CAT lock: %d left, can miss %d",
+                                                    budget.classesTillLock, budget.canMissTillLock);
+                                        })
+                                                .subscribeOn(Schedulers.io())
+                                                .observeOn(AndroidSchedulers.mainThread())
+                                                .subscribe(catLine -> {
+                                                    if (catLine != null && !catLine.isEmpty()) {
+                                                        attendanceExcessText.setText(baseLine + "\n" + catLine);
+                                                    }
+                                                }, err -> {
+                                                });
                                     }
                                 } else {
                                     attendanceExcessText.setVisibility(View.GONE);
@@ -447,6 +533,39 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                         public void onError(@io.reactivex.rxjava3.annotations.NonNull Throwable e) {
                         }
                     });
+        }
+
+        private void bindSimulatedAttendance(CombinedTimetableItem timetableItem, boolean simulated) {
+            View badge = this.timetableItem.findViewById(R.id.layout_schedule_attendance);
+            TextView percentage = this.timetableItem.findViewById(R.id.text_view_schedule_attendance);
+            TextView caption = this.timetableItem.findViewById(R.id.text_view_schedule_attendance_caption);
+            if (badge == null || percentage == null || caption == null) {
+                return;
+            }
+            if (!(this.timetableItem instanceof com.google.android.material.card.MaterialCardView)) {
+                badge.setVisibility(View.GONE);
+                return;
+            }
+            com.google.android.material.card.MaterialCardView card =
+                    (com.google.android.material.card.MaterialCardView) this.timetableItem;
+            if (!simulated) {
+                badge.setVisibility(View.GONE);
+                card.setStrokeColor(MaterialColors.getColor(card, com.google.android.material.R.attr.colorOutlineVariant));
+                return;
+            }
+            int simulatedPct = timetableItem.simulatedAttendancePercentage;
+            int color = simulatedPct < 75
+                    ? MaterialColors.getColor(card, com.google.android.material.R.attr.colorError)
+                    : MaterialColors.getColor(card, com.google.android.material.R.attr.colorPrimary);
+            percentage.setText(simulatedPct + "%");
+            percentage.setTextColor(color);
+            String official = timetableItem.attendancePercentage != null
+                    ? "was " + timetableItem.attendancePercentage + "%"
+                    : "simulated";
+            caption.setText("sim · -" + timetableItem.simulatedMissedUnits + " · " + official);
+            caption.setTextColor(color);
+            badge.setVisibility(View.VISIBLE);
+            card.setStrokeColor(color);
         }
 
         @SuppressLint("SetTextI18n")
