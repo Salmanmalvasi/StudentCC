@@ -17,7 +17,7 @@ import okhttp3.Dns;
  * (e.g. vtopcc5.vit.ac.in resolving to [122.187.117.188, 118.95.161.165]).
  *
  * Guarantees:
- * 1. Delegates to Dns.SYSTEM to strictly respect system DNS, caching TTLs, and dynamic network changes.
+ * 1. Defaults to Dns.SYSTEM to respect system DNS, caching TTLs, and dynamic network changes.
  * 2. Never hardcodes static IPs.
  * 3. Preserves original hostname for TLS SNI and server certificate verification (*.vit.ac.in).
  * 4. Reorders returned addresses so the known-working IP is attempted first, eliminating connection timeouts.
@@ -28,6 +28,16 @@ public class VTOPAdaptiveDns implements Dns {
 
     // Holds the IP address string of the most recent verified successful connection
     private static final AtomicReference<String> lastKnownWorkingIp = new AtomicReference<>(null);
+
+    private final Dns resolver;
+
+    public VTOPAdaptiveDns() {
+        this(Dns.SYSTEM);
+    }
+
+    VTOPAdaptiveDns(Dns resolver) {
+        this.resolver = resolver;
+    }
 
     /**
      * Records an IP address that successfully completed a TCP & TLS handshake.
@@ -56,7 +66,7 @@ public class VTOPAdaptiveDns implements Dns {
 
     @Override
     public List<InetAddress> lookup(String hostname) throws UnknownHostException {
-        List<InetAddress> systemAddresses = Dns.SYSTEM.lookup(hostname);
+        List<InetAddress> systemAddresses = resolver.lookup(hostname);
         if (systemAddresses == null || systemAddresses.size() <= 1) {
             return systemAddresses;
         }
