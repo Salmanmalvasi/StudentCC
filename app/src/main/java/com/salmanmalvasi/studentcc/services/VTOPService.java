@@ -1517,7 +1517,7 @@ public class VTOPService extends Service {
 
     /**
      * Function to get a list of the semesters. These semesters are obtained from
-     * the Timetable page.
+     * the Marks page.
      */
     private void getSemesters() {
         /*
@@ -1543,28 +1543,35 @@ public class VTOPService extends Service {
                 "var response = {};" +
                 "$.ajax({" +
                 "    type: 'POST'," +
-                "    url : 'academics/common/StudentTimeTableChn'," +
+                "    url : 'examinations/StudentMarkView'," +
                 "    data : data," +
                 "    async: false," +
                 "    success: function(res) {" +
-                "        if (res.toLowerCase().includes('not authorized')) {" +
+                "        var html = (typeof res === 'string') ? res : '';" +
+                "        if (html.toLowerCase().includes('not authorized')) {" +
                 "            response.error_code = 1;" +
                 "            response.error_message = 'Unauthorised user agent';" +
-                "        } else if (res.toLowerCase().includes('time table')) {" +
-                "            var doc = new DOMParser().parseFromString(res, 'text/html');" +
-                "            var options = doc.getElementById('semesterSubId').getElementsByTagName('option');" +
-                "            var semesters = [];" +
-                "            for(var i = 0; i < options.length; ++i) {" +
-                "                if(!options[i].value) {" +
-                "                    continue;" +
+                "        } else {" +
+                "            var doc = new DOMParser().parseFromString(html, 'text/html');" +
+                "            var select = doc.getElementById('semesterSubId') || doc.querySelector(\"select[name='semesterSubId'], #semSubId, select[name='semSubId']\");" +
+                "            if (select) {" +
+                "                var options = select.getElementsByTagName('option');" +
+                "                var semesters = [];" +
+                "                for(var i = 0; i < options.length; ++i) {" +
+                "                    var val = (options[i].value || '').trim();" +
+                "                    var label = (options[i].innerText || options[i].textContent || '').trim();" +
+                "                    var lowerLabel = label.toLowerCase();" +
+                "                    if(!val || !label || lowerLabel.indexOf('choose semester') !== -1 || lowerLabel.indexOf('select semester') !== -1) {" +
+                "                        continue;" +
+                "                    }" +
+                "                    var semester = {" +
+                "                        name: label," +
+                "                        id: val" +
+                "                    };" +
+                "                    semesters.push(semester);" +
                 "                }" +
-                "                var semester = {" +
-                "                    name: options[i].innerText," +
-                "                    id: options[i].value" +
-                "                };" +
-                "                semesters.push(semester);" +
+                "                response.semesters = semesters;" +
                 "            }" +
-                "            response.semesters = semesters;" +
                 "        }" +
                 "        response.csrf = $('input[name=\"_csrf\"]').val() || '';" +
                 "        response.authorizedID = $('#authorizedIDX').val() || '';" +

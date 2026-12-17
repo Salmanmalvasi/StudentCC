@@ -58,10 +58,19 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
 
     private final List<CombinedTimetableItem> timetable;
     private final int status;
+    private final java.time.LocalDate viewedDate;
 
     public TimetableItemAdapter(List<Timetable.AllData> originalTimetable, int status) {
+        this(originalTimetable, status, null);
+    }
+
+    public TimetableItemAdapter(
+            List<Timetable.AllData> originalTimetable,
+            int status,
+            java.time.LocalDate viewedDate) {
         this.timetable = combineTimetableItems(originalTimetable);
         this.status = status;
+        this.viewedDate = viewedDate;
     }
 
     // Class to represent combined timetable items
@@ -166,7 +175,7 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
 
     @Override
     public void onBindViewHolder(@NonNull TimetableItemAdapter.ViewHolder holder, int position) {
-        holder.setTimetableItem(this.timetable.get(position), this.status);
+        holder.setTimetableItem(this.timetable.get(position), this.status, this.viewedDate);
 
         // Dynamic staggered entrance animation
         holder.itemView.setAlpha(0f);
@@ -198,6 +207,13 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
         }
 
         public void setTimetableItem(CombinedTimetableItem timetableItem, int status) {
+            setTimetableItem(timetableItem, status, null);
+        }
+
+        public void setTimetableItem(
+                CombinedTimetableItem timetableItem,
+                int status,
+                java.time.LocalDate viewedDate) {
             ImageView courseType = this.timetableItem.findViewById(R.id.image_view_course_type);
             TextView courseCode = this.timetableItem.findViewById(R.id.text_view_course_code);
             TextView courseName = this.timetableItem.findViewById(R.id.text_view_course_name);
@@ -259,10 +275,10 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                         DrawableCompat.wrap(endDrawable.getDrawable()),
                         MaterialColors.getColor(endDrawable, R.attr.colorOnSurfaceVariant));
             }
-            this.classProgress.setOnClickListener(view -> this.onClick(timetableItem.slotId));
+            this.classProgress.setOnClickListener(view -> this.onClick(timetableItem.slotId, viewedDate));
         }
 
-        private void onClick(int slotId) {
+        private void onClick(int slotId, java.time.LocalDate viewedDate) {
             Context context = this.timetableItem.getContext();
 
             BottomSheetDialog bottomSheetDialog = new BottomSheetDialog(context);
@@ -422,79 +438,72 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
                                                 MaterialColors.getColor(attendanceExcessText, R.attr.colorError));
                                     }
 
-                                    // Append CAT lock budget ("CAT lock: X left, can miss Y") for this class
+                                    // Append CAT lock budget computed from the viewed date's remaining classes
                                     if (!cgpaExempt && course.courseCode != null) {
+                                        final Integer courseIdForCat = course.courseId;
                                         final String codeForCat = course.courseCode.trim();
                                         final String typeForCat = course.courseType != null ? course.courseType.trim() : "";
+                                        final java.time.LocalDate dateForCat = viewedDate;
                                         final String baseLine = attendanceExcessText.getText().toString();
                                         io.reactivex.rxjava3.core.Single.fromCallable(() -> {
+                                            Context appCtx = context.getApplicationContext();
                                             android.content.SharedPreferences prefs = com.salmanmalvasi.studentcc.helpers.SettingsRepository
-                                                    .getSharedPreferences(context);
-                                            long nowMs = System.currentTimeMillis();
+                                                    .getSharedPreferences(appCtx);
                                             long customMs = prefs.getLong("cat_lock_custom_date_ms", 0L);
-                                            java.util.Calendar catStart = null;
-                                            if (customMs > nowMs - 24L * 60 * 60 * 1000) {
-                                                catStart = java.util.Calendar.getInstance();
-                                                catStart.setTimeInMillis(customMs);
-                                            } else {
-                                                try {
-                                                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CatDateInfo fromCal =
-                                                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.findNextCatFromCalendar(
-                                                                    appDatabase.calendarEventDao().getAll().blockingGet(),
-                                                                    java.util.Calendar.getInstance());
-                                                    if (fromCal != null) catStart = fromCal.catStart;
-                                                } catch (Exception ignored) {
-                                                }
-                                                if (catStart == null) {
-                                                    try {
-                                                        long earliest = Long.MAX_VALUE;
-                                                        for (com.salmanmalvasi.studentcc.models.Exam ex : appDatabase.examsDao().getExams().blockingGet()) {
-                                                            if (ex.startTime != null && ex.startTime > nowMs && ex.title != null) {
-                                                                String up = ex.title.toUpperCase(Locale.US);
-                                                                if ((up.contains("CAT") || up.contains("FAT")) && ex.startTime < earliest) {
-                                                                    earliest = ex.startTime;
-                                                                }
-                                                            }
-                                                        }
-                                                        if (earliest != Long.MAX_VALUE) {
-                                                            catStart = java.util.Calendar.getInstance();
-                                                            catStart.setTimeInMillis(earliest);
-                                                        }
-                                                    } catch (Exception ignored) {
-                                                    }
-                                                }
-                                            }
-                                            if (catStart == null) return "";
-                                            java.util.Calendar lockDate = com.salmanmalvasi.studentcc.planning.CatLockCalculator.computeLockDate(catStart);
-                                            java.util.Calendar startFrom = java.util.Calendar.getInstance();
-                                            startFrom.add(java.util.Calendar.DAY_OF_YEAR, 1);
 
-                                            java.util.Map<Integer, Integer> perDay = new java.util.HashMap<>();
-                                            for (int day = java.util.Calendar.SUNDAY; day <= java.util.Calendar.SATURDAY; day++) {
-                                                try {
-                                                    for (com.salmanmalvasi.studentcc.models.Timetable.AllData s : appDatabase.timetableDao().get(day).blockingGet()) {
-                                                        if (s.courseCode != null && s.courseCode.trim().equals(codeForCat)
-                                                                && (typeForCat.isEmpty() || s.courseType == null || s.courseType.trim().equals(typeForCat))) {
-                                                            Integer prev = perDay.get(day);
-                                                            perDay.put(day, (prev == null ? 0 : prev) + 1);
-                                                        }
-                                                    }
-                                                } catch (Exception ignored) {
-                                                }
+                                            com.salmanmalvasi.studentcc.planning.AcademicSnapshot snapshot =
+                                                    new com.salmanmalvasi.studentcc.planning.AcademicRepository(appCtx).read();
+                                            com.salmanmalvasi.studentcc.planning.AcademicRepository.Scope scope =
+                                                    new com.salmanmalvasi.studentcc.planning.AcademicRepository.Scope(
+                                                            snapshot.account, snapshot.semester);
+                                            com.salmanmalvasi.studentcc.planning.ScheduleRepository.Overrides overrides =
+                                                    new com.salmanmalvasi.studentcc.planning.ScheduleOverrideRepository(appCtx).read(scope);
+                                            com.salmanmalvasi.studentcc.planning.ScheduleRepository schedule =
+                                                    new com.salmanmalvasi.studentcc.planning.ScheduleRepository(snapshot, overrides);
+
+                                            java.time.LocalDate today = snapshot.today();
+                                            java.time.LocalDate effectiveStart =
+                                                    com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                                            .resolveEffectiveStartDate(dateForCat, today);
+
+                                            java.util.List<com.salmanmalvasi.studentcc.models.CalendarEvent> calendarEvents =
+                                                    java.util.Collections.emptyList();
+                                            try {
+                                                calendarEvents = appDatabase.calendarEventDao().getAll().blockingGet();
+                                            } catch (Exception ignored) {
                                             }
-                                            int tillLock = com.salmanmalvasi.studentcc.planning.CatLockCalculator
-                                                    .countClassesBetween(startFrom, lockDate, perDay);
+
+                                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.CatDateInfo catInfo =
+                                                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.resolveNextCat(
+                                                            customMs, calendarEvents, snapshot.exams, effectiveStart);
+                                            if (catInfo == null) return "";
+
+                                            java.time.LocalDate lockDate =
+                                                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.computeLockLocalDate(
+                                                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.toLocalDate(catInfo.catStart));
+
+                                            com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component comp =
+                                                    findCatLockComponent(snapshot, courseIdForCat, codeForCat, typeForCat);
+                                            int tillLock;
+                                            if (comp != null && !snapshot.periods.isEmpty()) {
+                                                tillLock = com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                                        .countRemainingClassesForComponent(
+                                                                schedule, comp.key, effectiveStart, lockDate);
+                                            } else {
+                                                tillLock = countFallbackCatClasses(
+                                                        appDatabase, codeForCat, typeForCat, effectiveStart, lockDate);
+                                            }
+
                                             com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget budget =
                                                     com.salmanmalvasi.studentcc.planning.CatLockCalculator.calculateCourseBudget(
                                                             displayAttended, displayTotal, tillLock, 75.0);
-                                            return String.format(Locale.ENGLISH,
-                                                    "CAT lock: %d left, can miss %d",
-                                                    budget.classesTillLock, budget.canMissTillLock);
+                                            return com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                                    .formatBudgetSummaryForDate(catInfo.label, budget, effectiveStart, today);
                                         })
                                                 .subscribeOn(Schedulers.io())
                                                 .observeOn(AndroidSchedulers.mainThread())
                                                 .subscribe(catLine -> {
-                                                    if (catLine != null && !catLine.isEmpty()) {
+                                                    if (bottomSheetDialog.isShowing() && catLine != null && !catLine.isEmpty()) {
                                                         attendanceExcessText.setText(baseLine + "\n" + catLine);
                                                     }
                                                 }, err -> {
@@ -670,6 +679,59 @@ public class TimetableItemAdapter extends RecyclerView.Adapter<TimetableItemAdap
         private void setMaxClassProgress(long duration) {
             int minutes = (int) duration / (1000 * 60);
             this.classProgress.setMax(minutes * MULTIPLYING_FACTOR);
+        }
+
+        private static com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component findCatLockComponent(
+                com.salmanmalvasi.studentcc.planning.AcademicSnapshot snapshot,
+                Integer courseId,
+                String courseCode,
+                String courseType) {
+            if (snapshot == null) return null;
+            if (courseId != null) {
+                com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component byId =
+                        snapshot.byCourseId.get(courseId);
+                if (byId != null) return byId;
+            }
+            if (courseCode == null || courseCode.isEmpty()) return null;
+            boolean wantLab = courseType != null && courseType.toLowerCase(Locale.US).contains("lab");
+            com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component fallback = null;
+            for (com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component c : snapshot.components.values()) {
+                if (c.code.equalsIgnoreCase(courseCode)) {
+                    if (c.lab == wantLab) return c;
+                    if (fallback == null) fallback = c;
+                }
+            }
+            return fallback;
+        }
+
+        private static int countFallbackCatClasses(
+                AppDatabase appDatabase,
+                String codeForCat,
+                String typeForCat,
+                java.time.LocalDate startDate,
+                java.time.LocalDate lockDate) {
+            if (lockDate.isBefore(startDate)) {
+                return 0;
+            }
+            java.util.Map<Integer, Integer> perDay = new java.util.HashMap<>();
+            for (int calDay = Calendar.SUNDAY; calDay <= Calendar.SATURDAY; calDay++) {
+                // TimetableDao.get uses 0=Sunday..6=Saturday while Calendar uses 1=Sunday..7=Saturday.
+                int daoDay = calDay - 1;
+                try {
+                    for (Timetable.AllData s : appDatabase.timetableDao().get(daoDay).blockingGet()) {
+                        if (s.courseCode != null && s.courseCode.trim().equals(codeForCat)
+                                && (typeForCat.isEmpty() || s.courseType == null || s.courseType.trim().equals(typeForCat))) {
+                            Integer prev = perDay.get(calDay);
+                            perDay.put(calDay, (prev == null ? 0 : prev) + 1);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            return com.salmanmalvasi.studentcc.planning.CatLockCalculator.countClassesBetween(
+                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.toCalendar(startDate),
+                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.toCalendar(lockDate),
+                    perDay);
         }
     }
 }

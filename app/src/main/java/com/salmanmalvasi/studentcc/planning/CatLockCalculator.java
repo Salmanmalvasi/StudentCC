@@ -4,8 +4,17 @@ import com.salmanmalvasi.studentcc.models.CalendarEvent;
 
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.time.DayOfWeek;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -43,8 +52,52 @@ public final class CatLockCalculator {
         return cgpa >= 9.0f;
     }
 
+    private static final DateTimeFormatter SHORT_DATE_FMT =
+            DateTimeFormatter.ofPattern("MMM d", Locale.ENGLISH);
+
+    private static final class ExamBlock {
+        final LocalDate startDate;
+        LocalDate endDate;
+        final String label;
+
+        ExamBlock(LocalDate date, String label) {
+            this.startDate = date;
+            this.endDate = date;
+            this.label = label;
+        }
+    }
+
     /**
-     * Scans synced Academic Calendar events to find the earliest upcoming CAT start date.
+     * Resolves the effective start date for counting remaining classes toward CAT lock.
+     * Uses the date the user is viewing, clamped to {@code today} so already-elapsed days are not recounted.
+     */
+    public static LocalDate resolveEffectiveStartDate(LocalDate viewedDate, LocalDate today) {
+        LocalDate safeToday = today != null ? today : LocalDate.now(AcademicSnapshot.CAMPUS_ZONE);
+        if (viewedDate == null || viewedDate.isBefore(safeToday)) {
+            return safeToday;
+        }
+        return viewedDate;
+    }
+
+    public static Calendar toCalendar(LocalDate date) {
+        Calendar cal = Calendar.getInstance();
+        cal.set(Calendar.YEAR, date.getYear());
+        cal.set(Calendar.MONTH, date.getMonthValue() - 1);
+        cal.set(Calendar.DAY_OF_MONTH, date.getDayOfMonth());
+        normalizeToStartOfDay(cal);
+        return cal;
+    }
+
+    public static LocalDate toLocalDate(Calendar cal) {
+        return LocalDate.of(
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH) + 1,
+                cal.get(Calendar.DAY_OF_MONTH));
+    }
+
+    /**
+     * Scans synced Academic Calendar events to find the earliest upcoming CAT/FAT start date
+     * relative to {@code now}. Multi-day blocks for the same exam keep their first start date.
      */
     public static CatDateInfo findNextCatFromCalendar(List<CalendarEvent> events, Calendar now) {
         if (events == null || events.isEmpty()) {
@@ -52,10 +105,9 @@ public final class CatLockCalculator {
         }
         Calendar todayStart = (Calendar) (now != null ? now.clone() : Calendar.getInstance());
         normalizeToStartOfDay(todayStart);
+        LocalDate refDate = toLocalDate(todayStart);
 
-        Calendar earliest = null;
-        String earliestLabel = "CAT";
-
+        List<ExamBlock> entries = new ArrayList<>();
         for (CalendarEvent ev : events) {
             if (ev == null || ev.text == null || ev.month == null || ev.date <= 0) {
                 continue;
@@ -65,24 +117,100 @@ public final class CatLockCalculator {
                 continue;
             }
             Calendar parsed = parseCalendarEventDate(ev.month, ev.date);
-            if (parsed == null || parsed.before(todayStart)) {
+            if (parsed == null) {
                 continue;
             }
-            if (earliest == null || parsed.before(earliest)) {
-                earliest = parsed;
-                String compact = text.toUpperCase(Locale.US).replaceAll("[\\s\\-–]+", "");
-                if (compact.contains("CATII") || compact.contains("CAT2")) {
-                    earliestLabel = "CAT-II";
-                } else if (compact.contains("CATI") || compact.contains("CAT1")) {
-                    earliestLabel = "CAT-I";
-                } else if (compact.contains("FAT") || compact.contains("FINALASSESSMENT")) {
-                    earliestLabel = "FAT";
-                } else {
-                    earliestLabel = "CAT";
-                }
+            entries.add(new ExamBlock(toLocalDate(parsed), classifyExamLabel(text)));
+        }
+        return pickNextExamBlock(entries, refDate);
+    }
+
+    /**
+     * Resolves the next upcoming CAT/FAT exam relative to {@code referenceDate}, checking:
+     * 1) custom user-set date (if not already past {@code referenceDate}),
+     * 2) Academic Calendar events, and
+     * 3) synced Exam schedule entries.
+     */
+    public static CatDateInfo resolveNextCat(
+            long customDateMs,
+            List<CalendarEvent> calendarEvents,
+            List<AcademicSnapshot.ExamInfo> exams,
+            LocalDate referenceDate) {
+        LocalDate ref = referenceDate != null ? referenceDate : LocalDate.now(AcademicSnapshot.CAMPUS_ZONE);
+        if (customDateMs > 0L) {
+            LocalDate customDate = Instant.ofEpochMilli(customDateMs)
+                    .atZone(AcademicSnapshot.CAMPUS_ZONE)
+                    .toLocalDate();
+            if (!customDate.isBefore(ref)) {
+                return new CatDateInfo(toCalendar(customDate), "CAT");
             }
         }
-        return earliest != null ? new CatDateInfo(earliest, earliestLabel) : null;
+        CatDateInfo fromCalendar = findNextCatFromCalendar(calendarEvents, toCalendar(ref));
+        if (fromCalendar != null) {
+            return fromCalendar;
+        }
+        if (exams != null && !exams.isEmpty()) {
+            List<ExamBlock> examEntries = new ArrayList<>();
+            for (AcademicSnapshot.ExamInfo ex : exams) {
+                if (ex == null || ex.title == null || ex.title.isEmpty()) {
+                    continue;
+                }
+                String up = ex.title.toUpperCase(Locale.US);
+                if (up.contains("CAT") || up.contains("FAT")
+                        || EXAM_LOCK_EVENT_PATTERN.matcher(ex.title).find()) {
+                    examEntries.add(new ExamBlock(ex.date(), classifyExamLabel(ex.title)));
+                }
+            }
+            return pickNextExamBlock(examEntries, ref);
+        }
+        return null;
+    }
+
+    private static CatDateInfo pickNextExamBlock(List<ExamBlock> entries, LocalDate refDate) {
+        if (entries.isEmpty()) {
+            return null;
+        }
+        entries.sort(Comparator.comparing((ExamBlock b) -> b.startDate));
+        List<ExamBlock> merged = new ArrayList<>();
+        for (ExamBlock entry : entries) {
+            ExamBlock lastSame = null;
+            for (int i = merged.size() - 1; i >= 0; i--) {
+                ExamBlock candidate = merged.get(i);
+                if (candidate.label.equals(entry.label)
+                        && ChronoUnit.DAYS.between(candidate.endDate, entry.startDate) <= 14) {
+                    lastSame = candidate;
+                    break;
+                }
+            }
+            if (lastSame != null) {
+                if (entry.endDate.isAfter(lastSame.endDate)) {
+                    lastSame.endDate = entry.endDate;
+                }
+            } else {
+                merged.add(new ExamBlock(entry.startDate, entry.label));
+            }
+        }
+        for (ExamBlock block : merged) {
+            if (!block.endDate.isBefore(refDate)) {
+                return new CatDateInfo(toCalendar(block.startDate), block.label);
+            }
+        }
+        return null;
+    }
+
+    private static String classifyExamLabel(String text) {
+        if (text == null) {
+            return "CAT";
+        }
+        String compact = text.toUpperCase(Locale.US).replaceAll("[\\s\\-–]+", "");
+        if (compact.contains("CATII") || compact.contains("CAT2")) {
+            return "CAT-II";
+        } else if (compact.contains("CATI") || compact.contains("CAT1")) {
+            return "CAT-I";
+        } else if (compact.contains("FAT") || compact.contains("FINALASSESSMENT")) {
+            return "FAT";
+        }
+        return "CAT";
     }
 
     static Calendar parseCalendarEventDate(String monthYear, int dayOfMonth) {
@@ -141,6 +269,90 @@ public final class CatLockCalculator {
             lock.add(Calendar.DAY_OF_YEAR, -1);
         }
         return lock;
+    }
+
+    /**
+     * Returns the Wednesday strictly before {@code catStart} as a {@link LocalDate}.
+     */
+    public static LocalDate computeLockLocalDate(LocalDate catStart) {
+        LocalDate lock = catStart.minusDays(1);
+        while (lock.getDayOfWeek() != DayOfWeek.WEDNESDAY) {
+            lock = lock.minusDays(1);
+        }
+        return lock;
+    }
+
+    /**
+     * Counts remaining scheduled units per component from {@code viewedDate} (clamped to today)
+     * through {@code lockDate} (inclusive), using the dated {@link ScheduleRepository} so
+     * holidays, day-order overrides, posted attendance, and already-started classes on today
+     * are respected.
+     */
+    public static Map<String, Integer> countRemainingClassesByComponent(
+            ScheduleRepository schedule,
+            LocalDate viewedDate,
+            LocalDate lockDate) {
+        if (schedule == null || lockDate == null) {
+            return Collections.emptyMap();
+        }
+        LocalDate start = resolveEffectiveStartDate(viewedDate, schedule.snapshot.today());
+        if (lockDate.isBefore(start)) {
+            return Collections.emptyMap();
+        }
+        LocalDate end = ChronoUnit.DAYS.between(start, lockDate) > 366
+                ? start.plusDays(366)
+                : lockDate;
+        Map<String, Integer> counts = new HashMap<>();
+        for (ScheduleRepository.Session session : schedule.between(start, end)) {
+            counts.put(session.componentKey,
+                    counts.getOrDefault(session.componentKey, 0) + session.units);
+        }
+        return counts;
+    }
+
+    /**
+     * Counts remaining scheduled units for one component from {@code viewedDate} (clamped to today)
+     * through {@code lockDate} (inclusive).
+     */
+    public static int countRemainingClassesForComponent(
+            ScheduleRepository schedule,
+            String componentKey,
+            LocalDate viewedDate,
+            LocalDate lockDate) {
+        if (componentKey == null || componentKey.isEmpty()) {
+            return 0;
+        }
+        return countRemainingClassesByComponent(schedule, viewedDate, lockDate)
+                .getOrDefault(componentKey, 0);
+    }
+
+    public static String formatBudgetSummary(String examLabel, CourseCatBudget budget) {
+        return formatBudgetSummaryForDate(examLabel, budget, null, null);
+    }
+
+    public static String formatBudgetSummaryForDate(
+            String examLabel,
+            CourseCatBudget budget,
+            LocalDate viewedDate,
+            LocalDate today) {
+        if (budget == null) {
+            return "";
+        }
+        String prefix = (examLabel != null && !examLabel.trim().isEmpty())
+                ? examLabel.trim() + " lock"
+                : "CAT lock";
+        String dateTag = "";
+        if (viewedDate != null && today != null && viewedDate.isAfter(today)) {
+            dateTag = " (from " + viewedDate.format(SHORT_DATE_FMT) + ")";
+        }
+        if (!budget.canReachTarget) {
+            return String.format(Locale.ENGLISH,
+                    "%s%s: %d left, can miss 0 (max %.0f%%)",
+                    prefix, dateTag, budget.classesTillLock, budget.projectedMaxPercent);
+        }
+        return String.format(Locale.ENGLISH,
+                "%s%s: %d left, can miss %d",
+                prefix, dateTag, budget.classesTillLock, budget.canMissTillLock);
     }
 
     /**

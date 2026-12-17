@@ -213,6 +213,9 @@ public class SkipAdvisorFragment extends Fragment {
         recyclerView.setVisibility(View.GONE);
         emptyStateCard.setVisibility(View.GONE);
 
+        // Reload CAT lock context alongside recommendations so per-day remaining counts stay fresh
+        loadCatLockContextForAdvisor();
+
         compositeDisposable.add(
                 Observable.fromCallable(() -> {
                     SkipAdvisorEngine engine = new SkipAdvisorEngine(requireContext());
@@ -334,6 +337,21 @@ public class SkipAdvisorFragment extends Fragment {
         compositeDisposable.dispose();
     }
 
+    private static final class DayCatLockData {
+        final String label;
+        final java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> byComponentKey;
+        final java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> byDisplayCode;
+
+        DayCatLockData(
+                String label,
+                java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> byComponentKey,
+                java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> byDisplayCode) {
+            this.label = label;
+            this.byComponentKey = byComponentKey;
+            this.byDisplayCode = byDisplayCode;
+        }
+    }
+
     private void loadCatLockContextForAdvisor() {
         if (getContext() == null) return;
         android.content.Context ctx = getContext().getApplicationContext();
@@ -344,87 +362,69 @@ public class SkipAdvisorFragment extends Fragment {
             float cgpa = prefs.getFloat("cgpa", 0f);
             boolean cgpaExempt = com.salmanmalvasi.studentcc.planning.CatLockCalculator.isCgpaExempt(cgpa);
 
-            long nowMs = System.currentTimeMillis();
             long customMs = prefs.getLong("cat_lock_custom_date_ms", 0L);
-            java.util.Calendar catStart = null;
-            if (customMs > nowMs - 24L * 60 * 60 * 1000) {
-                catStart = java.util.Calendar.getInstance();
-                catStart.setTimeInMillis(customMs);
-            } else {
-                try {
-                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CatDateInfo fromCal =
-                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.findNextCatFromCalendar(
-                                    db.calendarEventDao().getAll().blockingGet(), java.util.Calendar.getInstance());
-                    if (fromCal != null) catStart = fromCal.catStart;
-                } catch (Exception ignored) {
-                }
-                if (catStart == null) {
-                    try {
-                        long earliest = Long.MAX_VALUE;
-                        for (com.salmanmalvasi.studentcc.models.Exam ex : db.examsDao().getExams().blockingGet()) {
-                            if (ex.startTime != null && ex.startTime > nowMs && ex.title != null) {
-                                String up = ex.title.toUpperCase(Locale.US);
-                                if ((up.contains("CAT") || up.contains("FAT")) && ex.startTime < earliest) {
-                                    earliest = ex.startTime;
-                                }
-                            }
-                        }
-                        if (earliest != Long.MAX_VALUE) {
-                            catStart = java.util.Calendar.getInstance();
-                            catStart.setTimeInMillis(earliest);
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
+            com.salmanmalvasi.studentcc.planning.AcademicSnapshot snapshot =
+                    new com.salmanmalvasi.studentcc.planning.AcademicRepository(ctx).read();
+            com.salmanmalvasi.studentcc.planning.AcademicRepository.Scope scope =
+                    new com.salmanmalvasi.studentcc.planning.AcademicRepository.Scope(
+                            snapshot.account, snapshot.semester);
+            com.salmanmalvasi.studentcc.planning.ScheduleRepository.Overrides overrides =
+                    new com.salmanmalvasi.studentcc.planning.ScheduleOverrideRepository(ctx).read(scope);
+            com.salmanmalvasi.studentcc.planning.ScheduleRepository schedule =
+                    new com.salmanmalvasi.studentcc.planning.ScheduleRepository(snapshot, overrides);
+
+            java.util.List<com.salmanmalvasi.studentcc.models.CalendarEvent> calendarEvents =
+                    java.util.Collections.emptyList();
+            try {
+                calendarEvents = db.calendarEventDao().getAll().blockingGet();
+            } catch (Exception ignored) {
             }
 
-            java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> budgetMap = new java.util.HashMap<>();
-            if (catStart != null) {
-                java.util.Calendar lockDate = com.salmanmalvasi.studentcc.planning.CatLockCalculator.computeLockDate(catStart);
-                java.util.Calendar startFrom = java.util.Calendar.getInstance();
-                startFrom.add(java.util.Calendar.DAY_OF_YEAR, 1);
+            java.time.LocalDate today = snapshot.today();
+            java.util.Map<java.time.LocalDate, DayCatLockData> budgetsByDate = new java.util.HashMap<>();
 
-                java.util.Map<String, java.util.Map<Integer, Integer>> schedByCode = new java.util.HashMap<>();
-                for (int day = java.util.Calendar.SUNDAY; day <= java.util.Calendar.SATURDAY; day++) {
-                    try {
-                        for (com.salmanmalvasi.studentcc.models.Timetable.AllData slot : db.timetableDao().get(day).blockingGet()) {
-                            if (slot.courseCode == null) continue;
-                            String code = slot.courseCode.trim();
-                            java.util.Map<Integer, Integer> perDay = schedByCode.get(code);
-                            if (perDay == null) {
-                                perDay = new java.util.HashMap<>();
-                                schedByCode.put(code, perDay);
-                            }
-                            Integer prev = perDay.get(day);
-                            perDay.put(day, (prev == null ? 0 : prev) + 1);
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
+            // Precompute CAT lock remaining classes & budgets for each viewed day card (today .. today+7)
+            for (int dayOffset = 0; dayOffset <= 7; dayOffset++) {
+                java.time.LocalDate viewedDate = today.plusDays(dayOffset);
+                com.salmanmalvasi.studentcc.planning.CatLockCalculator.CatDateInfo catInfo =
+                        com.salmanmalvasi.studentcc.planning.CatLockCalculator.resolveNextCat(
+                                customMs, calendarEvents, snapshot.exams, viewedDate);
+                if (catInfo == null) continue;
 
-                java.util.Map<Integer, com.salmanmalvasi.studentcc.models.Attendance> attByCourse = new java.util.HashMap<>();
-                for (com.salmanmalvasi.studentcc.models.Attendance a : db.attendanceDao().getAll().blockingGet()) {
-                    attByCourse.put(a.courseId, a);
+                java.time.LocalDate lockDate =
+                        com.salmanmalvasi.studentcc.planning.CatLockCalculator.computeLockLocalDate(
+                                com.salmanmalvasi.studentcc.planning.CatLockCalculator.toLocalDate(catInfo.catStart));
+                java.util.Map<String, Integer> remainingByComponent =
+                        com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                .countRemainingClassesByComponent(schedule, viewedDate, lockDate);
+
+                java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> byKey =
+                        new java.util.HashMap<>();
+                java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> byCode =
+                        new java.util.HashMap<>();
+
+                for (com.salmanmalvasi.studentcc.planning.AcademicSnapshot.Component comp : snapshot.components.values()) {
+                    if (!comp.known()) continue;
+                    int tillLock = remainingByComponent.getOrDefault(comp.key, 0);
+                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget budget =
+                            com.salmanmalvasi.studentcc.planning.CatLockCalculator.calculateCourseBudget(
+                                    comp.attended, comp.total, tillLock, 75.0);
+                    byKey.put(comp.key, budget);
+                    String displayCode = (comp.code.isEmpty() ? comp.title : comp.code)
+                            + (comp.lab ? " (Lab)" : "");
+                    byCode.put(displayCode.trim(), budget);
                 }
-                for (com.salmanmalvasi.studentcc.models.Course c : db.coursesDao().getAllCourses().blockingGet()) {
-                    com.salmanmalvasi.studentcc.models.Attendance att = attByCourse.get(c.id);
-                    if (att == null || c.code == null) continue;
-                    String code = c.code.trim();
-                    int tillLock = com.salmanmalvasi.studentcc.planning.CatLockCalculator
-                            .countClassesBetween(startFrom, lockDate, schedByCode.get(code));
-                    budgetMap.put(code, com.salmanmalvasi.studentcc.planning.CatLockCalculator
-                            .calculateCourseBudget(att.attended, att.total, tillLock, 75.0));
-                }
+                budgetsByDate.put(viewedDate, new DayCatLockData(catInfo.label, byKey, byCode));
             }
-            return new Object[]{cgpaExempt, budgetMap};
+            return new Object[]{cgpaExempt, budgetsByDate};
         })
                 .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io())
                 .observeOn(io.reactivex.rxjava3.android.schedulers.AndroidSchedulers.mainThread())
                 .subscribe(res -> {
                     if (!isAdded() || adapter == null) return;
                     @SuppressWarnings("unchecked")
-                    java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> map =
-                            (java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget>) res[1];
+                    java.util.Map<java.time.LocalDate, DayCatLockData> map =
+                            (java.util.Map<java.time.LocalDate, DayCatLockData>) res[1];
                     adapter.setCatLockContext((Boolean) res[0], map);
                 }, err -> {
                 }));
@@ -438,7 +438,7 @@ public class SkipAdvisorFragment extends Fragment {
         private List<SkipRecommendation> recommendations;
         private double overallThreshold;
         private boolean cgpaExempt = false;
-        private java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> catBudgets =
+        private java.util.Map<java.time.LocalDate, DayCatLockData> catLockByDate =
                 java.util.Collections.emptyMap();
         private SimpleDateFormat dateFormat = new SimpleDateFormat("EEEE, MMM dd", Locale.ENGLISH);
         private SimpleDateFormat timeFormat = new SimpleDateFormat("h:mm a", Locale.ENGLISH);
@@ -449,9 +449,9 @@ public class SkipAdvisorFragment extends Fragment {
         }
 
         void setCatLockContext(boolean cgpaExempt,
-                               java.util.Map<String, com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget> catBudgets) {
+                               java.util.Map<java.time.LocalDate, DayCatLockData> catLockByDate) {
             this.cgpaExempt = cgpaExempt;
-            this.catBudgets = catBudgets != null ? catBudgets : java.util.Collections.emptyMap();
+            this.catLockByDate = catLockByDate != null ? catLockByDate : java.util.Collections.emptyMap();
             notifyDataSetChanged();
         }
 
@@ -557,17 +557,27 @@ public class SkipAdvisorFragment extends Fragment {
             // Subject impacts in expandable section
             holder.subjectImpactsContainer.removeAllViews();
             if (rec.subjectImpacts != null) {
+                java.time.LocalDate cardDate = java.time.Instant.ofEpochMilli(rec.date)
+                        .atZone(com.salmanmalvasi.studentcc.planning.AcademicSnapshot.CAMPUS_ZONE)
+                        .toLocalDate();
+                DayCatLockData dayCatLock = catLockByDate.get(cardDate);
                 for (SkipRecommendation.SubjectImpact impact : rec.subjectImpacts) {
                     TextView impactView = new TextView(holder.itemView.getContext());
-                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget catBudget =
-                            impact.courseCode != null ? catBudgets.get(impact.courseCode.trim()) : null;
+                    com.salmanmalvasi.studentcc.planning.CatLockCalculator.CourseCatBudget catBudget = null;
+                    if (dayCatLock != null) {
+                        if (impact.componentKey != null) {
+                            catBudget = dayCatLock.byComponentKey.get(impact.componentKey);
+                        }
+                        if (catBudget == null && impact.courseCode != null) {
+                            catBudget = dayCatLock.byDisplayCode.get(impact.courseCode.trim());
+                        }
+                    }
                     String catSuffix = "";
                     if (cgpaExempt) {
                         catSuffix = " · Exempted (9+ CGPA)";
                     } else if (catBudget != null) {
-                        catSuffix = String.format(Locale.ENGLISH,
-                                " · CAT lock: %d left, can miss %d",
-                                catBudget.classesTillLock, catBudget.canMissTillLock);
+                        catSuffix = " · " + com.salmanmalvasi.studentcc.planning.CatLockCalculator
+                                .formatBudgetSummary(dayCatLock.label, catBudget);
                     }
                     String impactText = String.format(Locale.ENGLISH,
                             "%s: %.1f%% → %.1f%% %s%s",

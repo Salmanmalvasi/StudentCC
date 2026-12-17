@@ -81,6 +81,7 @@ public class SkipRecommendation {
     }
     
     public static class SubjectImpact {
+        public String componentKey;
         public String courseCode;
         public String courseTitle;
         public float currentAttendance;

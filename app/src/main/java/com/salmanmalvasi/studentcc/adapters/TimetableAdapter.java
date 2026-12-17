@@ -76,19 +76,20 @@ public class TimetableAdapter extends RecyclerView.Adapter<TimetableAdapter.View
                         timetableView.getContext().getApplicationContext(), date))
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(schedule -> bindDaySchedule(timetableView, position, status, schedule),
+                .subscribe(schedule -> bindDaySchedule(timetableView, position, date, status, schedule),
                         e -> timetableView.setAdapter(new EmptyStateAdapter(EmptyStateAdapter.TYPE_ERROR, "Error: " + e.getLocalizedMessage())));
     }
 
     private void bindDaySchedule(
             RecyclerView timetableView,
             int position,
+            java.time.LocalDate viewedDate,
             int status,
             com.salmanmalvasi.studentcc.planning.TimetableRepository.DaySchedule schedule) {
         Context context = timetableView.getContext();
         if (!schedule.scheduledClasses.isEmpty()) {
             showRegularOnHoliday[position] = false;
-            TimetableItemAdapter items = new TimetableItemAdapter(schedule.scheduledClasses, status);
+            TimetableItemAdapter items = new TimetableItemAdapter(schedule.scheduledClasses, status, viewedDate);
             if (hasSimulatedAttendance(schedule.scheduledClasses)) {
                 timetableView.setAdapter(new ConcatAdapter(new SimulationNoticeAdapter(), items));
             } else {
@@ -112,7 +113,7 @@ public class TimetableAdapter extends RecyclerView.Adapter<TimetableAdapter.View
                 notifyItemChanged(position);
             });
             RecyclerView.Adapter<?> items = new TimetableItemAdapter(
-                    schedule.regularClasses, TimetableItemAdapter.STATUS_FUTURE);
+                    schedule.regularClasses, TimetableItemAdapter.STATUS_FUTURE, viewedDate);
             if (hasSimulatedAttendance(schedule.regularClasses)) {
                 timetableView.setAdapter(new ConcatAdapter(banner, new SimulationNoticeAdapter(), items));
             } else {

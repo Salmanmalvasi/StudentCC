@@ -312,6 +312,7 @@ public class SkipAdvisorEngine {
                     boolean safe = AttendanceEngine.atLeast(comp.attended, afterTotal, minCourseAttendance);
 
                     SkipRecommendation.SubjectImpact impact = new SkipRecommendation.SubjectImpact();
+                    impact.componentKey = comp.key;
                     impact.courseCode = displayCode;
                     impact.courseTitle = comp.label();
                     impact.currentAttendance = (float) beforePct;
