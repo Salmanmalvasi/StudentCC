@@ -86,9 +86,9 @@ jobs:
         import os, pathlib, re
         source = pathlib.Path('app/build.gradle').read_text()
         code = re.search(r'^\s*versionCode\s+(\d+)\s*$', source, re.M)
-        name = re.search(r'^\s*versionName\s+"(\d+\.\d+\.\d+)"\s*$', source, re.M)
+        name = re.search(r'^\s*versionName\s+"(\d+\.\d+\.\d+(?:\.\d+)?)"\s*$', source, re.M)
         if not code or not name:
-            raise SystemExit('Set an integer versionCode and a numeric x.y.z versionName in app/build.gradle')
+            raise SystemExit('Set an integer versionCode and a numeric x.y.z(.w) versionName in app/build.gradle')
         tag = f'v{name[1]}'
         with open(os.environ['GITHUB_ENV'], 'a') as output:
             output.write(f'VERSION_CODE={code[1]}\nVERSION_NAME={name[1]}\nRELEASE_TAG={tag}\n')
@@ -128,7 +128,10 @@ jobs:
                         raise SystemExit('versionCode must be greater than the latest published APK versionCode')
                 import re
                 old = latest['tag_name'].lstrip('vV')
-                if re.fullmatch(r'\d+\.\d+\.\d+', old) and tuple(map(int, os.environ['VERSION_NAME'].split('.'))) <= tuple(map(int, old.split('.'))):
+                def ver_tuple(v):
+                    parts = [int(p) for p in v.split('.')]
+                    return tuple(parts + [0] * (4 - len(parts)))
+                if re.fullmatch(r'\d+\.\d+\.\d+(?:\.\d+)?', old) and ver_tuple(os.environ['VERSION_NAME']) <= ver_tuple(old):
                     raise SystemExit('versionName must be newer than the latest published stable release')
         with open(os.environ['GITHUB_ENV'], 'a') as output:
             output.write('PUBLISH_RELEASE=' + str(publish).lower() + '\n')

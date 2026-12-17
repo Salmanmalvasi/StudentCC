@@ -212,7 +212,7 @@ def validate_release_and_metadata(
 
     version_code = int(about.get("versionCode") or 0)
     version_name = str(about.get("versionName") or "").strip()
-    if version_code <= 0 or not re.fullmatch(r"\d+\.\d+\.\d+", version_name):
+    if version_code <= 0 or not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", version_name):
         raise ValueError(f"about.json has invalid versionCode={version_code} or versionName={version_name!r}.")
 
     sha256 = str(about.get("sha256") or "").strip().lower()
@@ -249,7 +249,7 @@ def extract_gradle_version_info(gradle_path: str) -> dict[str, Any]:
     with open(gradle_path, encoding="utf-8") as handle:
         source = handle.read()
     code = re.search(r"^\s*versionCode\s+(\d+)\s*$", source, re.M)
-    name = re.search(r'^\s*versionName\s+"(\d+\.\d+\.\d+)"\s*$', source, re.M)
+    name = re.search(r'^\s*versionName\s+"(\d+\.\d+\.\d+(?:\.\d+)?)"\s*$', source, re.M)
     if not code or not name:
         raise ValueError(f"Could not extract versionCode and versionName from {gradle_path}")
     version_code = int(code.group(1))
